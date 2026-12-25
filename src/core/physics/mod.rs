@@ -1,5 +1,10 @@
-pub mod transform3d;
-pub mod collider;
+mod components;
+mod world2d;
+mod world3d;
 
-pub use transform3d::{Transform3D, CHUNK_SIZE};
-pub use collider::{ColliderShape, PhysicsBodyType};
+pub use components::{
+    Collider2D, Collider3D, ColliderShape2D, ColliderShape3D, CollisionPair, RigidBody2D,
+    RigidBody3D, StaticBody2D, StaticBody3D,
+};
+pub use world2d::PhysicsWorld2D;
+pub use world3d::PhysicsWorld3D;

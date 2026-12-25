@@ -1,4 +1,9 @@
-pub mod physics;
-pub mod scene;
-pub mod bevy_bridge;
+pub mod components;
+pub mod events;
 pub mod input;
+pub mod physics;
+pub mod render;
+#[path = "scene/scene.rs"]
+pub mod scene;
+#[path = "data/Transform.rs"]
+pub mod transform;

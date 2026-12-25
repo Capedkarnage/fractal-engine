@@ -2,18 +2,36 @@
 name = "engine"
 version = "0.1.0"
 edition = "2024"
+build = "src/build.rs"
 
 [dependencies]
-bevy = { version = "0.20.1", default-features = false, features = [
-    "3d",
-    "bevy_ui",
-    "bevy_ui_render",
-    "bevy_text",
-    "default_font",
-    "wayland",
-    "x11",
-] }
-bevy_rapier3d = { version = "0.37.0", features = [ "simd8", "parallel" ] }
-
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
+typetag = "0.2"
+tobj = { version = "3.2", default-features = false, features = ["async"]}
+
+wgpu = "31.0.1"
+anyhow = "1.0"
+winit = { version = "0.30", features = ["android-native-activity"] }
+env_logger = "0.10"
+log = "0.4"
+pollster = "0.3"
+bytemuck = { version = "1.24", features = [ "derive" ] }
+cgmath = { version = "0.18", features = ["serde"] }
+slotmap = "1.1.1"
+rapier2d = "0.36.1"
+rapier3d = "0.36.1"
+fontdue = "0.9"
+
+[dependencies.image]
+version = "0.24"
+default-features = false
+features = ["png", "jpeg"]
+
+[build-dependencies]
+anyhow = "1.0"
+fs_extra = "1.2"
+glob = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+reqwest = { version = "0.11" }
