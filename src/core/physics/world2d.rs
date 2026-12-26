@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+use cgmath::{Matrix3, SquareMatrix};
+
 use rapier2d::{
     geometry::{ColliderHandle, CollisionEvent},
     pipeline::{ActiveEvents, ChannelEventCollector},
@@ -15,7 +17,7 @@ use crate::core::{
     events::Signal,
     physics::{Collider2D, ColliderShape2D, CollisionPair, RigidBody2D, StaticBody2D},
     scene::{Object, Scene},
-    transform::Transform2D,
+    transform::{ChunkPosition3D, Transform2D},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,6 +43,7 @@ pub struct PhysicsWorld2D {
     collision_started: Signal<CollisionPair>,
     collision_ended: Signal<CollisionPair>,
     active_collisions: HashMap<(usize, usize), CollisionPair>,
+    physics_origin: Option<ChunkPosition3D>,
 }
 
 impl PhysicsWorld2D {
@@ -61,6 +64,7 @@ impl PhysicsWorld2D {
             collision_started: Signal::default(),
             collision_ended: Signal::default(),
             active_collisions: HashMap::new(),
+            physics_origin: None,
         }
     }
 
@@ -125,7 +129,10 @@ impl PhysicsWorld2D {
                 collider,
             };
             drop(transform);
-            let (body_position, body_rotation) = world_pose_2d(object);
+            let (world_position, body_rotation) = world_pose_2d(object);
+            let physics_origin = *self.physics_origin.get_or_insert(world_position);
+            let relative_position = world_position.relative_to(physics_origin);
+            let body_position = cgmath::Vector2::new(relative_position.x, relative_position.y);
 
             let rebuild = self
                 .bodies
@@ -198,6 +205,9 @@ impl PhysicsWorld2D {
         for identity in stale_ids {
             self.remove_body(identity);
         }
+        if self.bodies.is_empty() {
+            self.physics_origin = None;
+        }
 
         self.rapier.gravity = RapierVector2::new(self.gravity[0], self.gravity[1]);
         self.rapier.integration_parameters.dt = delta.as_secs_f32();
@@ -216,11 +226,15 @@ impl PhysicsWorld2D {
             };
             let translation = body.translation();
             let rotation = body.rotation().angle();
-            set_local_pose_2d(
-                &object,
-                cgmath::Vector2::new(translation.x, translation.y),
-                rotation,
-            );
+            let physics_origin = self
+                .physics_origin
+                .expect("active physics bodies have an origin");
+            let world_position = physics_origin.translated_by(cgmath::Vector3::new(
+                f64::from(translation.x),
+                f64::from(translation.y),
+                0.0,
+            ));
+            set_local_pose_2d(&object, world_position, rotation);
             if let Some(mut settings) = object.get_component_mut::<RigidBody2D>() {
                 let linear_velocity = body.linvel();
                 settings.set_linear_velocity([linear_velocity.x, linear_velocity.y]);
@@ -375,7 +389,7 @@ fn scene_objects(scene: &Scene) -> Vec<Object> {
     objects
 }
 
-fn world_pose_2d(object: &Object) -> (cgmath::Vector2<f32>, f32) {
+fn world_pose_2d(object: &Object) -> (ChunkPosition3D, f32) {
     let mut ancestors = Vec::new();
     let mut current = Some(object.clone_handle());
     while let Some(node) = current {
@@ -384,25 +398,23 @@ fn world_pose_2d(object: &Object) -> (cgmath::Vector2<f32>, f32) {
     }
     ancestors.reverse();
 
-    let mut position = cgmath::Vector2::new(0.0, 0.0);
+    let mut position = ChunkPosition3D::origin(0.0);
     let mut rotation = 0.0;
-    let mut scale = cgmath::Vector2::new(1.0, 1.0);
+    let mut linear = Matrix3::identity();
     for node in ancestors {
         if let Some(transform) = node.get_component::<Transform2D>() {
-            let local_position = transform.position_with_chunk();
-            let scaled_position =
-                cgmath::Vector2::new(local_position.x * scale.x, local_position.y * scale.y);
-            position += rotate_2d(scaled_position, rotation);
+            position = position.translated(ChunkPosition3D::from_2d(&transform), linear);
+            let scale = transform.scale();
+            linear = linear
+                * Matrix3::from_angle_z(cgmath::Rad(transform.rotation()))
+                * Matrix3::from_diagonal(cgmath::Vector3::new(scale.x, scale.y, 1.0));
             rotation += transform.rotation();
-            let local_scale = transform.scale();
-            scale.x *= local_scale.x;
-            scale.y *= local_scale.y;
         }
     }
     (position, rotation)
 }
 
-fn parent_pose_2d(object: &Object) -> (cgmath::Vector2<f32>, f32, cgmath::Vector2<f32>) {
+fn parent_pose_2d(object: &Object) -> (ChunkPosition3D, f32, Matrix3<f32>) {
     let mut ancestors = Vec::new();
     let mut current = object.parent();
     while let Some(node) = current {
@@ -411,50 +423,37 @@ fn parent_pose_2d(object: &Object) -> (cgmath::Vector2<f32>, f32, cgmath::Vector
     }
     ancestors.reverse();
 
-    let mut position = cgmath::Vector2::new(0.0, 0.0);
+    let mut position = ChunkPosition3D::origin(0.0);
     let mut rotation = 0.0;
-    let mut scale = cgmath::Vector2::new(1.0, 1.0);
+    let mut linear = Matrix3::identity();
     for node in ancestors {
         if let Some(transform) = node.get_component::<Transform2D>() {
-            let local_position = transform.position_with_chunk();
-            position += rotate_2d(
-                cgmath::Vector2::new(local_position.x * scale.x, local_position.y * scale.y),
-                rotation,
-            );
-            rotation += transform.rotation();
+            position = position.translated(ChunkPosition3D::from_2d(&transform), linear);
             let local_scale = transform.scale();
-            scale.x *= local_scale.x;
-            scale.y *= local_scale.y;
+            linear = linear
+                * Matrix3::from_angle_z(cgmath::Rad(transform.rotation()))
+                * Matrix3::from_diagonal(cgmath::Vector3::new(local_scale.x, local_scale.y, 1.0));
+            rotation += transform.rotation();
         }
     }
-    (position, rotation, scale)
+    (position, rotation, linear)
 }
 
-fn set_local_pose_2d(object: &Object, world_position: cgmath::Vector2<f32>, world_rotation: f32) {
-    let (parent_position, parent_rotation, parent_scale) = parent_pose_2d(object);
-    let mut local_position = rotate_2d(world_position - parent_position, -parent_rotation);
-    if parent_scale.x.abs() > f32::EPSILON {
-        local_position.x /= parent_scale.x;
-    } else {
-        local_position.x = 0.0;
-    }
-    if parent_scale.y.abs() > f32::EPSILON {
-        local_position.y /= parent_scale.y;
-    } else {
-        local_position.y = 0.0;
-    }
+fn set_local_pose_2d(object: &Object, world_position: ChunkPosition3D, world_rotation: f32) {
+    let (parent_position, parent_rotation, parent_linear) = parent_pose_2d(object);
+    let local_position = world_position.relative_position(
+        parent_position,
+        parent_linear.invert().unwrap_or_else(Matrix3::identity),
+    );
+    let chunk = local_position.chunk();
+    let offset = local_position.local_offset();
     if let Some(mut transform) = object.get_component_mut::<Transform2D>() {
-        transform.override_position_with_chunk(local_position);
+        transform.override_chunked_position(
+            cgmath::Vector2::new(chunk.x, chunk.y),
+            cgmath::Vector2::new(offset.x, offset.y),
+        );
         transform.override_rotation(world_rotation - parent_rotation);
     }
-}
-
-fn rotate_2d(vector: cgmath::Vector2<f32>, angle: f32) -> cgmath::Vector2<f32> {
-    let (sin, cos) = angle.sin_cos();
-    cgmath::Vector2::new(
-        vector.x * cos - vector.y * sin,
-        vector.x * sin + vector.y * cos,
-    )
 }
 
 #[cfg(test)]
@@ -523,7 +522,10 @@ mod tests {
             physics.step(&scene, step);
         }
 
-        let y = world_pose_2d(&ball).0.y;
+        let y = world_pose_2d(&ball)
+            .0
+            .relative_to(ChunkPosition3D::origin(0.0))
+            .y;
         assert!(y > 0.9 && y < 1.1, "ball settled at y={y}");
         assert!(starts.get() > 0);
         assert!(touched.get() > 0);

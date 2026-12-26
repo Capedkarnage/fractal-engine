@@ -239,7 +239,16 @@ impl Object {
         children.into_iter()
     }
 
-    pub fn create_child(&mut self, name: impl Into<String>) -> Object {
+    /// Returns every nested child in depth-first order, excluding this object.
+    pub fn descendants(&self) -> impl Iterator<Item = Object> {
+        let mut descendants = Vec::new();
+        for child in self.children() {
+            collect_objects(child, &mut descendants);
+        }
+        descendants.into_iter()
+    }
+
+    pub fn create_object(&mut self, name: impl Into<String>) -> Object {
         let child = Object::new(name.into(), Some(self));
         self.inner.borrow_mut().children.push(child.clone_handle());
         child
@@ -569,6 +578,15 @@ impl Scene {
         self.children.iter().cloned()
     }
 
+    /// Returns all objects in this scene in depth-first order, including scene roots.
+    pub fn descendants(&self) -> impl Iterator<Item = Object> {
+        let mut descendants = Vec::new();
+        for object in self.objects() {
+            collect_objects(object, &mut descendants);
+        }
+        descendants.into_iter()
+    }
+
     pub fn find_object(&self, name: &str) -> Option<Object> {
         self.children
             .iter()
@@ -788,7 +806,7 @@ impl Scene {
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("Scene Instance");
-        let instance = parent.create_child(name);
+        let instance = parent.create_object(name);
         instance.add_component(SceneInstance::new(scene_path));
 
         if let Err(error) = self.prepare_assets(renderer).await {
@@ -1108,7 +1126,7 @@ fn object_from_data(
 }
 
 fn append_object_data(object: &mut Object, object_data: serialize::ObjectData) -> Object {
-    let mut child = object.create_child(object_data.name);
+    let mut child = object.create_object(object_data.name);
     object_from_data(&mut child, object_data.children, object_data.components);
     child
 }
@@ -1186,7 +1204,7 @@ mod tests {
     fn find_object_searches_nested_children() {
         let mut scene = Scene::new();
         let mut parent = scene.create_object("parent");
-        let child = parent.create_child("target");
+        let child = parent.create_object("target");
         child.add_component(Marker(9));
 
         assert_eq!(
@@ -1199,12 +1217,37 @@ mod tests {
     }
 
     #[test]
+    fn descendants_include_nested_objects_in_depth_first_order() {
+        let mut scene = Scene::new();
+        let mut first = scene.create_object("first");
+        let mut nested = first.create_object("nested");
+        nested.create_object("deep");
+        scene.create_object("second");
+
+        let scene_descendants = scene.descendants().collect::<Vec<_>>();
+        assert_eq!(
+            scene_descendants
+                .iter()
+                .map(Object::name)
+                .collect::<Vec<_>>(),
+            ["first", "nested", "deep", "second"]
+        );
+        assert_eq!(
+            first
+                .descendants()
+                .map(|object| object.name())
+                .collect::<Vec<_>>(),
+            ["nested", "deep"]
+        );
+    }
+
+    #[test]
     fn linked_scene_instances_save_the_reference_without_generated_children() {
         let mut scene = Scene::new();
         let mut root = scene.create_object("World");
-        let mut instance = root.create_child("Room");
+        let mut instance = root.create_object("Room");
         instance.add_component(SceneInstance::new("rooms/room.fscn"));
-        instance.create_child("Imported Root");
+        instance.create_object("Imported Root");
 
         let text = ron::ser::to_string(&scene).unwrap();
         let restored: Scene = ron::de::from_str(&text).unwrap();
@@ -1237,9 +1280,9 @@ mod tests {
         let mut scene = Scene::new();
         scene.source_path = Some(PathBuf::from("levels/main.fscn"));
         let mut root = scene.create_object("Root");
-        let mut nested_root = root.create_child("Nested Root");
+        let mut nested_root = root.create_object("Nested Root");
         assign_source_path_to_tree(&nested_root, Path::new("levels/rooms/room.fscn"));
-        let nested_instance = nested_root.create_child("Tree Instance");
+        let nested_instance = nested_root.create_object("Tree Instance");
         nested_instance.add_component(SceneInstance::new("../props/tree.fscn"));
         let mut pending = VecDeque::new();
         collect_scene_instances(
@@ -1260,7 +1303,7 @@ mod tests {
         let mut source = Scene::new();
         let mut source_root = source.create_object("Linked Root");
         source_root.add_component(Transform3D::new());
-        let source_child = source_root.create_child("Linked Child");
+        let source_child = source_root.create_object("Linked Child");
         source_child.add_component(Marker(12));
 
         let source_text = ron::ser::to_string(&source).unwrap();
@@ -1285,8 +1328,8 @@ mod tests {
     fn destroying_a_child_detaches_only_that_object() {
         let mut scene = Scene::new();
         let mut parent = scene.create_object("parent");
-        let child = parent.create_child("child");
-        let sibling = parent.create_child("sibling");
+        let child = parent.create_object("child");
+        let sibling = parent.create_object("sibling");
 
         assert!(child.destroy());
         assert!(child.parent().is_none());
@@ -1301,7 +1344,7 @@ mod tests {
         let mut scene = Scene::new();
         let mut source_scene = Scene::new();
         let mut root = source_scene.create_object("preserved root");
-        let child = root.create_child("child");
+        let child = root.create_object("child");
 
         assert!(scene.add_root(root.clone_handle()));
         assert!(!scene.add_root(root));
@@ -1313,10 +1356,10 @@ mod tests {
     fn saving_can_exclude_editor_objects_without_mutating_the_live_scene() {
         let mut scene = Scene::new();
         let mut world = scene.create_object("World");
-        let child = world.create_child("Child");
+        let child = world.create_object("Child");
         child.add_component(Marker(5));
-        let mut gizmo = world.create_child("__EditorGizmo");
-        gizmo.create_child("X Gizmo Axis");
+        let mut gizmo = world.create_object("__EditorGizmo");
+        gizmo.create_object("X Gizmo Axis");
         scene.create_object("__EditorToolbar");
 
         let path = std::env::temp_dir().join(format!(
@@ -1535,7 +1578,7 @@ mod tests {
         let mut scene = Scene::new();
         let mut object = scene.create_object("parent");
         object.add_component(Marker(7));
-        let child = object.create_child("child");
+        let child = object.create_object("child");
         child.add_component(Marker(11));
 
         let path =

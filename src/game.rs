@@ -61,6 +61,59 @@ pub enum EditorObjectKind {
     Sphere,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Windowed or borderless-fullscreen display mode.
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    Fullscreen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Physical-pixel window size and display mode.
+pub struct WindowSettings {
+    /// Windowed width in physical pixels; retained while fullscreen.
+    pub width: u32,
+    /// Windowed height in physical pixels; retained while fullscreen.
+    pub height: u32,
+    pub mode: WindowMode,
+}
+
+impl WindowSettings {
+    pub const DEFAULT: Self = Self::windowed(1920, 1080);
+
+    pub const fn windowed(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            mode: WindowMode::Windowed,
+        }
+    }
+
+    pub const fn fullscreen(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            mode: WindowMode::Fullscreen,
+        }
+    }
+
+    pub const fn is_valid(self) -> bool {
+        self.width > 0 && self.height > 0
+    }
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// A window configuration requested by the game.
+pub enum WindowCommand {
+    SetSettings(WindowSettings),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameDiagnostics {
     pub fps: f32,
@@ -77,10 +130,15 @@ pub trait Game: 'static {
     const DEFAULT_SCENE_PATH: Option<&'static str> = None;
     /// Anti-aliasing mode selected by the engine during startup.
     const ANTI_ALIASING: AntiAliasing = AntiAliasing::None;
-    /// Global chunk size for all 2D transforms. Set to 0 to disable chunk movement.
-    const CHUNK_SIZE_2D: i32 = 0;
-    /// Global chunk size for all 3D transforms. Set to 0 to disable chunk movement.
-    const CHUNK_SIZE_3D: i32 = 0;
+    /// Global 2D chunk size in world units. Non-positive values disable chunk movement.
+    const CHUNK_SIZE_2D: f32 = 0.0;
+    /// Global 3D chunk size in world units. Non-positive values disable chunk movement.
+    const CHUNK_SIZE_3D: f32 = 0.0;
+    /// Number of chunks rendered on each axis around the camera's chunk.
+    /// Zero renders only objects in the same chunk; a zero chunk size disables culling.
+    const CHUNK_RENDER_DISTANCE: u32 = 0;
+    /// Initial size and display mode for the native window.
+    const DEFAULT_WINDOW_SETTINGS: WindowSettings = WindowSettings::DEFAULT;
     /// Number of fixed updates per second.
     const FIXED_UPDATE_HZ: u32 = 60;
 
@@ -94,7 +152,17 @@ pub trait Game: 'static {
         Vec::new()
     }
 
-    /// Notifies the game after a successful scene mutation or load.
+    /// Hands pending window changes to the engine for application outside the event callback.
+    fn take_window_commands(&mut self) -> Vec<WindowCommand> {
+        Vec::new()
+    }
+
+    /// Notifies the game after initial setup and each successful editor command that changes the scene.
+    fn scene_changed(&mut self, scene: &Scene) {
+        self.scene_edited(scene);
+    }
+
+    /// Compatibility hook called by the default [`Game::scene_changed`] implementation.
     fn scene_edited(&mut self, _scene: &Scene) {}
 
     /// Notifies the game when the editor creates an object.
@@ -113,6 +181,7 @@ pub trait Game: 'static {
         Ok(())
     }
 
+    /// Updates the game with the scene currently loaded by the engine.
     fn update(
         &mut self,
         _scene: &Scene,

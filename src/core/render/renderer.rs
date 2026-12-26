@@ -27,7 +27,7 @@ use crate::core::{
     },
     physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
     scene::{Object, Scene},
-    transform::{Transform2D, Transform3D},
+    transform::{ChunkPosition3D, Transform2D, Transform3D},
 };
 
 #[cfg(test)]
@@ -363,13 +363,33 @@ struct CameraFrame {
     view_projection: Matrix4<f32>,
     viewport_pixels: [u32; 4],
     mode: CameraMode,
+    position: ChunkPosition3D,
+}
+
+#[derive(Clone, Copy)]
+struct ChunkAwareTransform {
+    position: ChunkPosition3D,
+    linear: Matrix3<f32>,
+}
+
+impl ChunkAwareTransform {
+    fn identity() -> Self {
+        Self {
+            position: ChunkPosition3D::origin(0.0),
+            linear: Matrix3::identity(),
+        }
+    }
+
+    fn matrix_relative_to(self, origin: ChunkPosition3D) -> Matrix4<f32> {
+        Matrix4::from_translation(self.position.relative_to(origin)) * Matrix4::from(self.linear)
+    }
 }
 
 struct ViewportFrame {
     root: Object,
     display_object_id: usize,
-    parent_transform: Matrix4<f32>,
-    parent_transform_2d: Matrix4<f32>,
+    parent_transform: ChunkAwareTransform,
+    parent_transform_2d: ChunkAwareTransform,
     camera: CameraFrame,
     light_uniform: LightUniform,
     environment_uniform: EnvironmentUniform,
@@ -609,6 +629,7 @@ pub struct Renderer {
     wireframe_enabled: bool,
     wireframe_overlay_enabled: bool,
     collider_view_enabled: bool,
+    chunk_render_distance: u32,
     fxaa_pipeline: wgpu::RenderPipeline,
     fxaa_bind_group_layout: wgpu::BindGroupLayout,
     taa_pipeline: wgpu::RenderPipeline,
@@ -623,6 +644,7 @@ pub struct Renderer {
     taa_frame_index: u32,
     history_valid: bool,
     previous_view_projection: Matrix4<f32>,
+    previous_camera_position: Option<ChunkPosition3D>,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     ui_texture_bind_group_layout: wgpu::BindGroupLayout,
     ui_pipeline: wgpu::RenderPipeline,
@@ -1052,6 +1074,7 @@ impl Renderer {
             wireframe_enabled: false,
             wireframe_overlay_enabled: false,
             collider_view_enabled: false,
+            chunk_render_distance: 0,
             fxaa_pipeline,
             fxaa_bind_group_layout,
             taa_pipeline,
@@ -1066,6 +1089,7 @@ impl Renderer {
             taa_frame_index: 0,
             history_valid: false,
             previous_view_projection: Matrix4::identity(),
+            previous_camera_position: None,
             texture_bind_group_layout,
             ui_texture_bind_group_layout,
             ui_pipeline,
@@ -1083,12 +1107,7 @@ impl Renderer {
             viewport_targets: Vec::new(),
             instance_buffer,
             instance_capacity,
-            clear_color: wgpu::Color {
-                r: 0.1,
-                g: 0.2,
-                b: 0.3,
-                a: 1.0,
-            },
+            clear_color: wgpu::Color::BLACK,
             last_render_time: None,
             fps: 0.0,
             fps_window_start: Instant::now(),
@@ -1132,6 +1151,10 @@ impl Renderer {
 
     pub fn set_collider_view_enabled(&mut self, enabled: bool) {
         self.collider_view_enabled = enabled;
+    }
+
+    pub fn set_chunk_render_distance(&mut self, distance: u32) {
+        self.chunk_render_distance = distance;
     }
 
     pub async fn load_model(&self, file_name: &str) -> Result<Rc<Model>> {
@@ -1435,6 +1458,7 @@ impl Renderer {
         self.taa_frame_index = 0;
         self.history_valid = false;
         self.previous_view_projection = Matrix4::identity();
+        self.previous_camera_position = None;
     }
 
     fn create_taa_targets(&self) -> TaaTargets {
@@ -1654,6 +1678,7 @@ impl Renderer {
         let default_background = self.clear_color;
         let mut draw_items = Vec::new();
         let collider_view_enabled = self.collider_view_enabled;
+        let chunk_render_distance = self.chunk_render_distance;
         let mut resolve_primitive = |shape| self.primitive_model(shape);
         for viewport in &mut viewports {
             let environment = find_world_environment(&viewport.root)?;
@@ -1674,12 +1699,18 @@ impl Renderer {
                     }
                 },
             );
-            viewport.light_uniform = collect_lights(&viewport.root, viewport.parent_transform)?;
+            viewport.light_uniform = collect_lights(
+                &viewport.root,
+                viewport.parent_transform,
+                viewport.camera.position,
+            )?;
             let start = draw_items.len();
             let frustum = Frustum::from_view_projection(viewport.camera.view_projection);
             collect_draw_items(
                 &viewport.root,
                 viewport.parent_transform,
+                viewport.camera.position,
+                chunk_render_distance,
                 Some(&frustum),
                 &mut resolve_primitive,
                 &mut draw_items,
@@ -1692,6 +1723,8 @@ impl Renderer {
                     &viewport.root,
                     viewport.parent_transform,
                     viewport.parent_transform_2d,
+                    viewport.camera.position,
+                    chunk_render_distance,
                     true,
                     viewport.camera.mode,
                     Some(&frustum),
@@ -1706,7 +1739,11 @@ impl Renderer {
         let mut pending_2d_draws = Vec::new();
         for viewport in &mut viewports {
             let start = pending_2d_draws.len();
-            pending_2d_draws.extend(collect_sprite_draws(viewport, &self.ui_white_texture)?);
+            pending_2d_draws.extend(collect_sprite_draws(
+                viewport,
+                &self.ui_white_texture,
+                chunk_render_distance,
+            )?);
             viewport.sprite_draws = start..pending_2d_draws.len();
         }
         let ui_overlay_start = pending_2d_draws.len();
@@ -1831,13 +1868,21 @@ impl Renderer {
             let inverse_current_view_projection = current_view_projection
                 .invert()
                 .ok_or_else(|| anyhow!("The camera view-projection matrix is not invertible"))?;
+            let previous_view_projection = if self.history_valid {
+                let previous_camera_position = self
+                    .previous_camera_position
+                    .unwrap_or(viewports[0].camera.position);
+                let origin_delta = viewports[0]
+                    .camera
+                    .position
+                    .relative_to(previous_camera_position);
+                self.previous_view_projection * Matrix4::from_translation(origin_delta)
+            } else {
+                unjittered_view_projection
+            };
             let taa_parameters = TaaParameters {
                 inverse_current_view_projection: inverse_current_view_projection.into(),
-                previous_view_projection: if self.history_valid {
-                    self.previous_view_projection.into()
-                } else {
-                    unjittered_view_projection.into()
-                },
+                previous_view_projection: previous_view_projection.into(),
                 feedback: 0.9,
                 history_valid: u32::from(self.history_valid),
                 current_jitter_uv,
@@ -2293,6 +2338,8 @@ impl Renderer {
             self.taa_frame_index = self.taa_frame_index.wrapping_add(1);
             self.history_valid = true;
             self.previous_view_projection = unjittered_view_projection;
+            self.previous_camera_position =
+                viewports.first().map(|viewport| viewport.camera.position);
         }
         Ok(())
     }
@@ -2785,43 +2832,50 @@ fn transform_position(transform: Matrix4<f32>, position: Vector3<f32>) -> Vector
     Vector3::new(world_position.x, world_position.y, world_position.z)
 }
 
-fn local_transform(object: &Object) -> Matrix4<f32> {
+fn world_transform_3d(parent: ChunkAwareTransform, object: &Object) -> ChunkAwareTransform {
     if !object
         .component_status::<Transform3D>()
         .is_some_and(|status| status.is_active())
     {
-        return Matrix4::identity();
+        return parent;
     }
 
     let Some(transform) = object.get_component::<Transform3D>() else {
-        return Matrix4::identity();
+        return parent;
     };
 
-    Matrix4::from_translation(transform.position_with_chunk())
-        * Matrix4::from(transform.rotation())
-        * Matrix4::from_nonuniform_scale(
-            transform.scale().x,
-            transform.scale().y,
-            transform.scale().z,
-        )
+    let scale = transform.scale();
+    let local_linear = Matrix3::from(transform.rotation())
+        * Matrix3::from_diagonal(Vector3::new(scale.x, scale.y, scale.z));
+    ChunkAwareTransform {
+        position: parent
+            .position
+            .translated(ChunkPosition3D::from_3d(&transform), parent.linear),
+        linear: parent.linear * local_linear,
+    }
 }
 
-fn local_transform2d(object: &Object) -> Matrix4<f32> {
+fn world_transform_2d(parent: ChunkAwareTransform, object: &Object) -> ChunkAwareTransform {
     if !object
         .component_status::<Transform2D>()
         .is_some_and(|status| status.is_active())
     {
-        return Matrix4::identity();
+        return parent;
     }
 
     let Some(transform) = object.get_component::<Transform2D>() else {
-        return Matrix4::identity();
+        return parent;
     };
 
-    let position = transform.position_with_chunk();
-    Matrix4::from_translation(Vector3::new(position.x, position.y, 0.0))
-        * Matrix4::from_angle_z(cgmath::Rad(transform.rotation()))
-        * Matrix4::from_nonuniform_scale(transform.scale().x, transform.scale().y, 1.0)
+    let scale = transform.scale();
+    let local_linear = Matrix3::from_angle_z(Rad(transform.rotation()))
+        * Matrix3::from_diagonal(Vector3::new(scale.x, scale.y, 1.0));
+    ChunkAwareTransform {
+        position: parent
+            .position
+            .translated(ChunkPosition3D::from_2d(&transform), parent.linear),
+        linear: parent.linear * local_linear,
+    }
 }
 
 fn viewport_pixels(rect: UiRectF) -> Option<[u32; 4]> {
@@ -2852,8 +2906,8 @@ fn find_viewports(
 
     fn find_camera(
         object: &Object,
-        parent_transform: Matrix4<f32>,
-        parent_transform_2d: Matrix4<f32>,
+        parent_transform: ChunkAwareTransform,
+        parent_transform_2d: ChunkAwareTransform,
         root: bool,
         viewport_name: &str,
         pixel_viewport: [u32; 4],
@@ -2863,8 +2917,8 @@ fn find_viewports(
             return Ok(());
         }
 
-        let world_transform = parent_transform * local_transform(object);
-        let world_transform_2d = parent_transform_2d * local_transform2d(object);
+        let world_transform = world_transform_3d(parent_transform, object);
+        let world_transform_2d = world_transform_2d(parent_transform_2d, object);
         if object
             .component_status::<Camera>()
             .is_some_and(|status| status.is_active())
@@ -2906,12 +2960,15 @@ fn find_viewports(
                             )
                         }
                     };
-                    if let Some(view) = camera_transform.invert() {
+                    if let Some(view_linear) = camera_transform.linear.invert() {
                         active_camera.replace(CameraFrame {
-                            view_position: camera_transform.w.into(),
-                            view_projection: OPENGL_TO_WGPU_MATRIX * projection * view,
+                            view_position: [0.0, 0.0, 0.0, 1.0],
+                            view_projection: OPENGL_TO_WGPU_MATRIX
+                                * projection
+                                * Matrix4::from(view_linear),
                             viewport_pixels: pixel_viewport,
                             mode: camera.mode(),
+                            position: camera_transform.position,
                         });
                     }
                 }
@@ -2934,13 +2991,13 @@ fn find_viewports(
 
     fn visit(
         object: &Object,
-        parent_transform: Matrix4<f32>,
-        parent_transform_2d: Matrix4<f32>,
+        parent_transform: ChunkAwareTransform,
+        parent_transform_2d: ChunkAwareTransform,
         display_nodes: &HashMap<usize, (UiRectF, bool)>,
         viewports: &mut Vec<ViewportFrame>,
     ) -> Result<()> {
-        let world_transform = parent_transform * local_transform(object);
-        let world_transform_2d = parent_transform_2d * local_transform2d(object);
+        let world_transform = world_transform_3d(parent_transform, object);
+        let world_transform_2d = world_transform_2d(parent_transform_2d, object);
         if object
             .component_status::<Viewport>()
             .is_some_and(|status| status.is_active())
@@ -3011,8 +3068,8 @@ fn find_viewports(
     for object in scene.objects() {
         visit(
             &object,
-            Matrix4::identity(),
-            Matrix4::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkAwareTransform::identity(),
             &display_nodes,
             &mut viewports,
         )?;
@@ -3148,23 +3205,28 @@ fn collect_ui_draws(
 fn collect_sprite_draws(
     viewport: &ViewportFrame,
     white_texture: &Rc<Texture>,
+    chunk_render_distance: u32,
 ) -> Result<Vec<PendingUiDraw>> {
     fn visit(
         object: &Object,
-        parent_transform: Matrix4<f32>,
+        parent_transform: ChunkAwareTransform,
         root: bool,
         viewport: &ViewportFrame,
         white_texture: &Rc<Texture>,
+        chunk_render_distance: u32,
         order: &mut usize,
         draws: &mut Vec<PendingUiDraw>,
     ) -> Result<()> {
         if !root && has_active_viewport(object) {
             return Ok(());
         }
-        let world_transform = parent_transform * local_transform2d(object);
-        if object
-            .component_status::<Sprite2D>()
-            .is_some_and(|status| status.is_active())
+        let world_transform = world_transform_2d(parent_transform, object);
+        if world_transform
+            .position
+            .is_within_chunk_render_distance(viewport.camera.position, chunk_render_distance)
+            && object
+                .component_status::<Sprite2D>()
+                .is_some_and(|status| status.is_active())
         {
             if let Some(sprite) = object.get_component::<Sprite2D>() {
                 let texture = if let Some(texture) = sprite.texture() {
@@ -3188,7 +3250,7 @@ fn collect_sprite_draws(
                 ];
                 let clip_positions = local_positions.map(|position| {
                     let clip = viewport.camera.view_projection
-                        * world_transform
+                        * world_transform.matrix_relative_to(viewport.camera.position)
                         * cgmath::Vector4::new(position[0], position[1], 0.0, 1.0);
                     [clip.x / clip.w, clip.y / clip.w]
                 });
@@ -3203,6 +3265,7 @@ fn collect_sprite_draws(
                 false,
                 viewport,
                 white_texture,
+                chunk_render_distance,
                 order,
                 draws,
             )?;
@@ -3221,6 +3284,7 @@ fn collect_sprite_draws(
         true,
         viewport,
         white_texture,
+        chunk_render_distance,
         &mut order,
         &mut draws,
     )?;
@@ -3445,24 +3509,29 @@ fn halton(mut index: u32, base: u32) -> f32 {
     value
 }
 
-fn collect_lights(root: &Object, parent_transform: Matrix4<f32>) -> Result<LightUniform> {
+fn collect_lights(
+    root: &Object,
+    parent_transform: ChunkAwareTransform,
+    camera_position: ChunkPosition3D,
+) -> Result<LightUniform> {
     fn visit(
         object: &Object,
-        parent_transform: Matrix4<f32>,
+        parent_transform: ChunkAwareTransform,
+        camera_position: ChunkPosition3D,
         root: bool,
         lights: &mut Vec<GpuLight>,
     ) {
         if !root && has_active_viewport(object) {
             return;
         }
-        let world_transform = parent_transform * local_transform(object);
+        let world_transform = world_transform_3d(parent_transform, object);
         if object
             .component_status::<Light>()
             .is_some_and(|status| status.is_active())
         {
             if let Some(light) = object.get_component::<Light>() {
-                let position = world_transform.w;
-                let mut direction = -world_transform.z.truncate();
+                let position = world_transform.position.relative_to(camera_position);
+                let mut direction = -world_transform.linear.z;
                 if direction.magnitude2() <= f32::EPSILON {
                     direction = -Vector3::unit_z();
                 } else {
@@ -3499,12 +3568,12 @@ fn collect_lights(root: &Object, parent_transform: Matrix4<f32>) -> Result<Light
         }
 
         for child in object.children() {
-            visit(&child, world_transform, false, lights);
+            visit(&child, world_transform, camera_position, false, lights);
         }
     }
 
     let mut lights = Vec::new();
-    visit(root, parent_transform, true, &mut lights);
+    visit(root, parent_transform, camera_position, true, &mut lights);
 
     if lights.len() > MAX_LIGHTS_PER_SCENE {
         bail!(
@@ -3522,7 +3591,9 @@ fn collect_lights(root: &Object, parent_transform: Matrix4<f32>) -> Result<Light
 
 fn collect_draw_items(
     object: &Object,
-    parent_transform: Matrix4<f32>,
+    parent_transform: ChunkAwareTransform,
+    camera_position: ChunkPosition3D,
+    chunk_render_distance: u32,
     frustum: Option<&Frustum>,
     resolve_primitive: &mut impl FnMut(PrimitiveShape) -> Result<Rc<Model>>,
     draw_items: &mut Vec<DrawItem>,
@@ -3530,6 +3601,8 @@ fn collect_draw_items(
     collect_draw_items_recursive(
         object,
         parent_transform,
+        camera_position,
+        chunk_render_distance,
         true,
         frustum,
         resolve_primitive,
@@ -3539,7 +3612,9 @@ fn collect_draw_items(
 
 fn collect_draw_items_recursive(
     object: &Object,
-    parent_transform: Matrix4<f32>,
+    parent_transform: ChunkAwareTransform,
+    camera_position: ChunkPosition3D,
+    chunk_render_distance: u32,
     root: bool,
     frustum: Option<&Frustum>,
     resolve_primitive: &mut impl FnMut(PrimitiveShape) -> Result<Rc<Model>>,
@@ -3549,10 +3624,14 @@ fn collect_draw_items_recursive(
         return Ok(());
     }
 
-    let world_transform = parent_transform * local_transform(object);
-    if object
-        .component_status::<Mesh3D>()
-        .is_some_and(|status| status.is_active())
+    let world_transform = world_transform_3d(parent_transform, object);
+    let render_transform = world_transform.matrix_relative_to(camera_position);
+    if world_transform
+        .position
+        .is_within_chunk_render_distance(camera_position, chunk_render_distance)
+        && object
+            .component_status::<Mesh3D>()
+            .is_some_and(|status| status.is_active())
     {
         if let Some(mesh) = object.get_component::<Mesh3D>() {
             let model = if let Some(model) = mesh.model() {
@@ -3576,13 +3655,14 @@ fn collect_draw_items_recursive(
                         );
                     }
                 }
-                if frustum.is_none_or(|frustum| is_visible(&model.bounds, world_transform, frustum))
+                if frustum
+                    .is_none_or(|frustum| is_visible(&model.bounds, render_transform, frustum))
                 {
-                    let sort_position = transform_position(world_transform, model.bounds.center);
+                    let sort_position = transform_position(render_transform, model.bounds.center);
                     draw_items.push(DrawItem {
                         model,
                         instance: InstanceRaw::from_world_transform(
-                            world_transform,
+                            render_transform,
                             [0.0, 0.85, 1.0],
                         ),
                         material_keys,
@@ -3597,6 +3677,8 @@ fn collect_draw_items_recursive(
         collect_draw_items_recursive(
             &child,
             world_transform,
+            camera_position,
+            chunk_render_distance,
             false,
             frustum,
             resolve_primitive,
@@ -3608,8 +3690,10 @@ fn collect_draw_items_recursive(
 
 fn collect_collider_draw_items(
     object: &Object,
-    parent_transform: Matrix4<f32>,
-    parent_transform_2d: Matrix4<f32>,
+    parent_transform: ChunkAwareTransform,
+    parent_transform_2d: ChunkAwareTransform,
+    camera_position: ChunkPosition3D,
+    chunk_render_distance: u32,
     root: bool,
     camera_mode: CameraMode,
     frustum: Option<&Frustum>,
@@ -3620,34 +3704,45 @@ fn collect_collider_draw_items(
         return Ok(());
     }
 
-    let world_transform = parent_transform * local_transform(object);
-    let world_transform_2d = parent_transform_2d * local_transform2d(object);
-    let collider = match camera_mode {
-        CameraMode::TwoD => object
-            .component_status::<Collider2D>()
-            .is_some_and(|status| status.is_active())
-            .then(|| {
-                object.get_component::<Collider2D>().map(|collider| {
-                    (
-                        collider_2d_primitive(collider.shape()),
-                        world_transform_2d * collider_offset_transform_2d(*collider),
-                    )
-                })
-            })
-            .flatten(),
-        CameraMode::ThreeD => object
-            .component_status::<Collider3D>()
-            .is_some_and(|status| status.is_active())
-            .then(|| {
-                object.get_component::<Collider3D>().map(|collider| {
-                    (
-                        collider_3d_primitive(collider.shape()),
-                        world_transform * collider_offset_transform_3d(*collider),
-                    )
-                })
-            })
-            .flatten(),
+    let world_transform = world_transform_3d(parent_transform, object);
+    let world_transform_2d = world_transform_2d(parent_transform_2d, object);
+    let world_position = match camera_mode {
+        CameraMode::TwoD => world_transform_2d.position,
+        CameraMode::ThreeD => world_transform.position,
     };
+    let collider =
+        if world_position.is_within_chunk_render_distance(camera_position, chunk_render_distance) {
+            match camera_mode {
+                CameraMode::TwoD => object
+                    .component_status::<Collider2D>()
+                    .is_some_and(|status| status.is_active())
+                    .then(|| {
+                        object.get_component::<Collider2D>().map(|collider| {
+                            (
+                                collider_2d_primitive(collider.shape()),
+                                world_transform_2d.matrix_relative_to(camera_position)
+                                    * collider_offset_transform_2d(*collider),
+                            )
+                        })
+                    })
+                    .flatten(),
+                CameraMode::ThreeD => object
+                    .component_status::<Collider3D>()
+                    .is_some_and(|status| status.is_active())
+                    .then(|| {
+                        object.get_component::<Collider3D>().map(|collider| {
+                            (
+                                collider_3d_primitive(collider.shape()),
+                                world_transform.matrix_relative_to(camera_position)
+                                    * collider_offset_transform_3d(*collider),
+                            )
+                        })
+                    })
+                    .flatten(),
+            }
+        } else {
+            None
+        };
     if let Some((shape, transform)) = collider {
         let model = resolve_primitive(shape)?;
         if frustum.is_none_or(|frustum| is_visible(&model.bounds, transform, frustum)) {
@@ -3665,6 +3760,8 @@ fn collect_collider_draw_items(
             &child,
             world_transform,
             world_transform_2d,
+            camera_position,
+            chunk_render_distance,
             false,
             camera_mode,
             frustum,
@@ -3829,7 +3926,13 @@ mod tests {
 
         let viewports = find_viewports(&scene, 1920, 1080).unwrap();
         assert_eq!(viewports.len(), 1);
-        assert_eq!(viewports[0].camera.view_position, [3.0, 2.0, 3.0, 1.0]);
+        assert_eq!(
+            viewports[0]
+                .camera
+                .position
+                .relative_to(ChunkPosition3D::origin(0.0)),
+            Vector3::new(3.0, 2.0, 3.0)
+        );
     }
 
     #[test]
@@ -3851,7 +3954,13 @@ mod tests {
         let viewports = find_viewports(&scene, 800, 600).unwrap();
         assert_eq!(viewports.len(), 1);
         assert_eq!(viewports[0].camera.mode, CameraMode::TwoD);
-        assert_eq!(viewports[0].camera.view_position, [3.0, 2.0, 0.0, 1.0]);
+        assert_eq!(
+            viewports[0]
+                .camera
+                .position
+                .relative_to(ChunkPosition3D::origin(0.0)),
+            Vector3::new(3.0, 2.0, 0.0)
+        );
         assert!((viewports[0].camera.view_projection.x.x - 0.15).abs() < 0.0001);
         assert!((viewports[0].camera.view_projection.y.y - 0.2).abs() < 0.0001);
     }
@@ -4066,7 +4175,13 @@ mod tests {
 
         let viewports = find_viewports(&scene, 800, 600).unwrap();
         assert_eq!(viewports.len(), 2);
-        assert_eq!(viewports[0].camera.view_position, [5.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            viewports[0]
+                .camera
+                .position
+                .relative_to(ChunkPosition3D::origin(0.0)),
+            Vector3::new(5.0, 0.0, 0.0)
+        );
         assert_eq!(viewports[0].camera.viewport_pixels, [0, 0, 400, 600]);
         assert_eq!(viewports[1].camera.viewport_pixels, [0, 0, 400, 600]);
 
@@ -4132,7 +4247,9 @@ mod tests {
         let mut resolve_primitive = |_| -> Result<Rc<Model>> { unreachable!() };
         collect_draw_items(
             &viewport,
-            Matrix4::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkPosition3D::origin(0.0),
+            0,
             None,
             &mut resolve_primitive,
             &mut draw_items,
@@ -4204,7 +4321,9 @@ mod tests {
         let mut resolve_primitive = |_| -> Result<Rc<Model>> { unreachable!() };
         collect_draw_items(
             &parent,
-            Matrix4::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkPosition3D::origin(0.0),
+            0,
             None,
             &mut resolve_primitive,
             &mut draw_items,
@@ -4238,7 +4357,9 @@ mod tests {
         let mut draw_items = Vec::new();
         collect_draw_items(
             &object,
-            Matrix4::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkPosition3D::origin(0.0),
+            0,
             None,
             &mut resolve_primitive,
             &mut draw_items,
@@ -4290,8 +4411,10 @@ mod tests {
         let mut draw_items = Vec::new();
         collect_collider_draw_items(
             &object,
-            Matrix4::identity(),
-            Matrix4::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkPosition3D::origin(0.0),
+            0,
             true,
             CameraMode::TwoD,
             None,
@@ -4306,8 +4429,10 @@ mod tests {
         draw_items.clear();
         collect_collider_draw_items(
             &object,
-            Matrix4::identity(),
-            Matrix4::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkAwareTransform::identity(),
+            ChunkPosition3D::origin(0.0),
+            0,
             true,
             CameraMode::ThreeD,
             None,
@@ -4347,7 +4472,12 @@ mod tests {
             30.0,
         ));
 
-        let lights = collect_lights(&viewport, Matrix4::identity()).unwrap();
+        let lights = collect_lights(
+            &viewport,
+            ChunkAwareTransform::identity(),
+            ChunkPosition3D::origin(0.0),
+        )
+        .unwrap();
         assert_eq!(lights.count[0], 4);
         assert_eq!(
             lights.lights.map(|light| light.params[0]),
@@ -4372,6 +4502,13 @@ mod tests {
                 .add_component(Light::ambient(Vector3::new(1.0, 1.0, 1.0), 0.1));
         }
 
-        assert!(collect_lights(&viewport, Matrix4::identity()).is_err());
+        assert!(
+            collect_lights(
+                &viewport,
+                ChunkAwareTransform::identity(),
+                ChunkPosition3D::origin(0.0),
+            )
+            .is_err()
+        );
     }
 }

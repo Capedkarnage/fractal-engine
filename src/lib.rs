@@ -16,6 +16,7 @@ use core::{
     scene::Scene,
     transform::Transform3D,
 };
+use winit::dpi::PhysicalSize;
 #[cfg(target_arch = "wasm32")]
 use winit::event_loop::EventLoopProxy;
 use winit::{
@@ -23,10 +24,13 @@ use winit::{
     event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoop},
     keyboard::KeyCode,
-    window::{Window, WindowId},
+    window::{Fullscreen, Window, WindowId},
 };
 
-pub use game::{EditorCommand, EditorObjectKind, FrameDiagnostics, Game, SimulationState};
+pub use game::{
+    EditorCommand, EditorObjectKind, FrameDiagnostics, Game, SimulationState, WindowCommand,
+    WindowMode, WindowSettings,
+};
 
 pub struct Engine;
 
@@ -84,6 +88,7 @@ impl<G: Game> State<G> {
         let mut renderer = Renderer::new(window.clone()).await?;
         renderer.resize(size.width, size.height);
         renderer.set_anti_aliasing(G::ANTI_ALIASING)?;
+        renderer.set_chunk_render_distance(G::CHUNK_RENDER_DISTANCE);
 
         let mut scene = Scene::new();
         let physics_2d = PhysicsWorld2D::new();
@@ -93,6 +98,7 @@ impl<G: Game> State<G> {
         }
         game.initialize(&mut scene, size, &physics_2d, &physics_3d)?;
         scene.prepare_assets(&renderer).await?;
+        game.scene_changed(&scene);
 
         Ok(Self {
             window,
@@ -142,6 +148,7 @@ impl<G: Game> State<G> {
         self.game
             .update(&self.scene, &self.input, delta, &diagnostics);
         self.process_editor_commands();
+        self.process_window_commands();
 
         if self.game.simulation_state() == SimulationState::Running {
             self.scene.update(delta);
@@ -167,6 +174,39 @@ impl<G: Game> State<G> {
 
         self.input.clear_frame_state();
         self.renderer.render(&self.scene)
+    }
+
+    fn process_window_commands(&mut self) {
+        for command in self.game.take_window_commands() {
+            match command {
+                WindowCommand::SetSettings(settings) => {
+                    if !settings.is_valid() {
+                        log::error!(
+                            "Ignoring invalid window size {}x{}",
+                            settings.width,
+                            settings.height
+                        );
+                        continue;
+                    }
+
+                    match settings.mode {
+                        WindowMode::Windowed => {
+                            self.window.set_fullscreen(None);
+                            if let Some(size) = self.window.request_inner_size(PhysicalSize::new(
+                                settings.width,
+                                settings.height,
+                            )) {
+                                self.resize(size.width, size.height);
+                            }
+                        }
+                        WindowMode::Fullscreen => {
+                            self.window
+                                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn process_editor_commands(&mut self) {
@@ -217,7 +257,7 @@ impl<G: Game> State<G> {
                     ("Scene loaded".to_string(), result, true)
                 }
                 EditorCommand::CreateChild { mut parent, name } => {
-                    let object = parent.create_child(name);
+                    let object = parent.create_object(name);
                     self.game.editor_object_created(&object);
                     ("Object added".to_string(), Ok(()), true)
                 }
@@ -227,7 +267,7 @@ impl<G: Game> State<G> {
                     kind,
                     position,
                 } => {
-                    let object = parent.create_child(name);
+                    let object = parent.create_object(name);
                     let mut transform = Transform3D::new();
                     transform.override_position(position);
                     object.add_component(transform);
@@ -244,7 +284,7 @@ impl<G: Game> State<G> {
                     ("Object created".to_string(), Ok(()), true)
                 }
                 EditorCommand::CreateCube { mut parent, name } => {
-                    let cube = parent.create_child(name);
+                    let cube = parent.create_object(name);
                     cube.add_component(Transform3D::new());
                     cube.add_component(Mesh3D::cube(Vector3::new(1.0, 1.0, 1.0)));
                     self.game.editor_object_created(&cube);
@@ -272,7 +312,7 @@ impl<G: Game> State<G> {
             self.game.editor_command_result(&message, result);
         }
         if scene_changed {
-            self.game.scene_edited(&self.scene);
+            self.game.scene_changed(&self.scene);
         }
     }
 }
@@ -314,6 +354,28 @@ impl<G: Game> App<G> {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Option<Arc<Window>> {
         #[allow(unused_mut)]
         let mut attributes = Window::default_attributes();
+
+        let settings = G::DEFAULT_WINDOW_SETTINGS;
+        if !settings.is_valid() {
+            self.error = Some(anyhow!(
+                "Invalid initial window size {}x{}",
+                settings.width,
+                settings.height
+            ));
+            event_loop.exit();
+            return None;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fullscreen = match settings.mode {
+                WindowMode::Windowed => None,
+                WindowMode::Fullscreen => Some(Fullscreen::Borderless(None)),
+            };
+            attributes = attributes
+                .with_inner_size(PhysicalSize::new(settings.width, settings.height))
+                .with_fullscreen(fullscreen);
+        }
 
         #[cfg(target_arch = "wasm32")]
         {
