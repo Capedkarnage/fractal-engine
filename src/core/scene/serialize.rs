@@ -13,6 +13,8 @@ pub struct ObjectData {
     pub name: String,
     pub children: Vec<ObjectData>,
     pub components: Vec<Box<dyn Component>>,
+    #[serde(default)]
+    pub prefab_path: Option<String>,
 }
 
 impl SceneData {

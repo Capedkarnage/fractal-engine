@@ -1,4 +1,4 @@
-use crate::core::scene::{Component, ComponentType};
+use crate::core::scene::{Component, ComponentField, ComponentType};
 use cgmath::{InnerSpace, Matrix3, One, Quaternion, SquareMatrix, Vector2, Vector3, Zero};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -324,6 +324,12 @@ impl Component for Transform2D {
     fn incompatible_components(&self) -> Vec<ComponentType> {
         vec![ComponentType::of::<Transform3D>()]
     }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Transform", |ui| {
+            crate::core::components::ui::component_properties::draw_transform_2d(ui, self);
+        })]
+    }
 }
 
 #[typetag::serde(name = "engine.transform3d")]
@@ -338,6 +344,12 @@ impl Component for Transform3D {
 
     fn incompatible_components(&self) -> Vec<ComponentType> {
         vec![ComponentType::of::<Transform2D>()]
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Transform", |ui| {
+            crate::core::components::ui::component_properties::draw_transform_3d(ui, self);
+        })]
     }
 }
 
@@ -354,6 +366,26 @@ impl Transform2D {
 
     pub fn chunk(&self) -> Vector2<i64> {
         self.chunk
+    }
+
+    pub fn chunk_size(&self) -> f32 {
+        self.chunk_size
+    }
+
+    pub fn set_chunk_size(&mut self, chunk_size: f32) {
+        let chunk_size = sanitize_chunk_size(chunk_size);
+        if self.chunk_size == chunk_size {
+            return;
+        }
+        let old_chunk_size = f64::from(self.chunk_size);
+        let world_position = Vector2::new(
+            f64::from(self.position.x) + self.chunk.x as f64 * old_chunk_size,
+            f64::from(self.position.y) + self.chunk.y as f64 * old_chunk_size,
+        );
+        self.chunk_size = chunk_size;
+        self.chunk = Vector2::zero();
+        self.position.x = wrap_axis(world_position.x, &mut self.chunk.x, self.chunk_size);
+        self.position.y = wrap_axis(world_position.y, &mut self.chunk.y, self.chunk_size);
     }
 
     pub fn translate_chunk(&mut self, offset: Vector2<i64>) {
@@ -455,6 +487,28 @@ impl Transform3D {
 
     pub fn chunk(&self) -> Vector3<i64> {
         self.chunk
+    }
+
+    pub fn chunk_size(&self) -> f32 {
+        self.chunk_size
+    }
+
+    pub fn set_chunk_size(&mut self, chunk_size: f32) {
+        let chunk_size = sanitize_chunk_size(chunk_size);
+        if self.chunk_size == chunk_size {
+            return;
+        }
+        let old_chunk_size = f64::from(self.chunk_size);
+        let world_position = Vector3::new(
+            f64::from(self.position.x) + self.chunk.x as f64 * old_chunk_size,
+            f64::from(self.position.y) + self.chunk.y as f64 * old_chunk_size,
+            f64::from(self.position.z) + self.chunk.z as f64 * old_chunk_size,
+        );
+        self.chunk_size = chunk_size;
+        self.chunk = Vector3::zero();
+        self.position.x = wrap_axis(world_position.x, &mut self.chunk.x, self.chunk_size);
+        self.position.y = wrap_axis(world_position.y, &mut self.chunk.y, self.chunk_size);
+        self.position.z = wrap_axis(world_position.z, &mut self.chunk.z, self.chunk_size);
     }
 
     pub fn translate_chunk(&mut self, offset: Vector3<i64>) {
@@ -598,6 +652,38 @@ mod tests {
 
         assert_eq!(transform.position(), Vector2::new(0.25, -0.25));
         assert_eq!(transform.chunk(), Vector2::new(1, -1));
+    }
+
+    #[test]
+    fn changing_chunk_size_preserves_world_positions_in_2d_and_3d() {
+        let mut transform_2d = Transform2D::new();
+        transform_2d.set_chunk_size(100.0);
+        transform_2d.override_chunked_position(Vector2::new(2, -2), Vector2::new(20.0, 10.0));
+        let world_2d = (
+            transform_2d.chunk().x as f64 * f64::from(transform_2d.chunk_size())
+                + f64::from(transform_2d.position().x),
+            transform_2d.chunk().y as f64 * f64::from(transform_2d.chunk_size())
+                + f64::from(transform_2d.position().y),
+        );
+
+        transform_2d.set_chunk_size(50.0);
+        assert_eq!(transform_2d.chunk(), Vector2::new(4, -4));
+        assert_eq!(transform_2d.position(), Vector2::new(20.0, 10.0));
+
+        transform_2d.set_chunk_size(0.0);
+        assert_eq!(transform_2d.chunk(), Vector2::zero());
+        assert_eq!(
+            transform_2d.position(),
+            Vector2::new(world_2d.0 as f32, world_2d.1 as f32)
+        );
+
+        let mut transform_3d = Transform3D::new();
+        transform_3d.set_chunk_size(80.0);
+        transform_3d
+            .override_chunked_position(Vector3::new(-1, 2, 1), Vector3::new(5.0, -10.0, 20.0));
+        transform_3d.set_chunk_size(40.0);
+        assert_eq!(transform_3d.chunk(), Vector3::new(-2, 4, 3));
+        assert_eq!(transform_3d.position(), Vector3::new(5.0, -10.0, -20.0));
     }
 
     #[test]

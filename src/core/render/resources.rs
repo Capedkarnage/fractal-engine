@@ -10,6 +10,18 @@ use wgpu::util::DeviceExt;
 
 use super::{model, primitives, texture};
 
+#[cfg(not(target_arch = "wasm32"))]
+fn local_asset_path(file_name: &str) -> std::path::PathBuf {
+    let source_path = std::path::Path::new("res").join(file_name);
+    if source_path.is_file() {
+        source_path
+    } else {
+        std::path::Path::new(env!("OUT_DIR"))
+            .join("res")
+            .join(file_name)
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn format_url(file_name: &str) -> reqwest::Url {
     let window = web_sys::window().unwrap();
@@ -29,12 +41,7 @@ pub async fn load_string(file_name: &str) -> anyhow::Result<String> {
         reqwest::get(url).await?.text().await?
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let txt = {
-        let path = std::path::Path::new(env!("OUT_DIR"))
-            .join("res")
-            .join(file_name);
-        std::fs::read_to_string(path)?
-    };
+    let txt = { std::fs::read_to_string(local_asset_path(file_name))? };
 
     Ok(txt)
 }
@@ -46,12 +53,7 @@ pub async fn load_binary(file_name: &str) -> anyhow::Result<Vec<u8>> {
         reqwest::get(url).await?.bytes().await?.to_vec()
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let data = {
-        let path = std::path::Path::new(env!("OUT_DIR"))
-            .join("res")
-            .join(file_name);
-        std::fs::read(path)?
-    };
+    let data = { std::fs::read(local_asset_path(file_name))? };
 
     Ok(data)
 }
@@ -92,6 +94,10 @@ pub async fn load_model(
     let obj_text = load_string(file_name).await?;
     let obj_cursor = Cursor::new(obj_text);
     let mut obj_reader = BufReader::new(obj_cursor);
+    let model_directory = std::path::Path::new(file_name)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""))
+        .to_path_buf();
 
     let (models, obj_materials) = tobj::load_obj_buf_async(
         &mut obj_reader,
@@ -100,9 +106,15 @@ pub async fn load_model(
             single_index: true,
             ..Default::default()
         },
-        |p| async move {
-            let mat_text = load_string(&p).await.unwrap();
-            tobj::load_mtl_buf(&mut BufReader::new(Cursor::new(mat_text)))
+        |p| {
+            let material_path = model_directory.join(p);
+            async move {
+                let material_path = material_path.to_string_lossy().into_owned();
+                let mat_text = load_string(&material_path)
+                    .await
+                    .map_err(|_| tobj::LoadError::OpenFileFailed)?;
+                tobj::load_mtl_buf(&mut BufReader::new(Cursor::new(mat_text)))
+            }
         },
     )
     .await?;
@@ -121,9 +133,14 @@ pub async fn load_model(
     )?);
     let mut materials = Vec::new();
     for m in obj_materials? {
+        let diffuse_texture_path = model_directory.join(&m.diffuse_texture);
+        let normal_texture_path = model_directory.join(&m.normal_texture);
+        let diffuse_texture_path = diffuse_texture_path.to_string_lossy().into_owned();
+        let normal_texture_path = normal_texture_path.to_string_lossy().into_owned();
         let diffuse_texture =
-            Rc::new(load_texture(&m.diffuse_texture, device, queue, false).await?);
-        let normal_texture = Rc::new(load_texture(&m.normal_texture, device, queue, true).await?);
+            Rc::new(load_texture(&diffuse_texture_path, device, queue, false).await?);
+        let normal_texture =
+            Rc::new(load_texture(&normal_texture_path, device, queue, true).await?);
 
         materials.push(model::Material::new(
             device,
@@ -377,5 +394,19 @@ mod tests {
         let indices = edge_indices(&[0, 1, 2, 2, 1, 3]);
 
         assert_eq!(indices, [0, 1, 1, 2, 0, 2, 1, 3, 2, 3]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn project_mesh_assets_are_resolved_before_bundled_assets() {
+        let project_asset = std::path::PathBuf::from("res/cube.obj");
+        if project_asset.is_file() {
+            assert_eq!(super::local_asset_path("cube.obj"), project_asset);
+        }
+        assert!(
+            std::fs::read_to_string(super::local_asset_path("cube.obj"))
+                .unwrap()
+                .contains("mtllib cube.mtl")
+        );
     }
 }

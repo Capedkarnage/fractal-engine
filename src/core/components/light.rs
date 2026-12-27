@@ -4,7 +4,7 @@ use cgmath::Vector3;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    scene::{Component, ComponentType},
+    scene::{Component, ComponentField, ComponentType},
     transform::Transform3D,
 };
 
@@ -110,5 +110,11 @@ impl Component for Light {
                 vec![ComponentType::of::<Transform3D>()]
             }
         }
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Lighting", |ui| {
+            crate::core::components::ui::component_properties::draw_light(ui, self, 0);
+        })]
     }
 }

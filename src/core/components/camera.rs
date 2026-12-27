@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 
 use crate::core::{
-    scene::{Component, ComponentType},
+    scene::{Component, ComponentField, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -41,6 +41,10 @@ impl Camera {
         self.mode
     }
 
+    pub fn set_mode(&mut self, mode: CameraMode) {
+        self.mode = mode;
+    }
+
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -51,6 +55,12 @@ impl Camera {
 
     pub fn fov_y_degrees(&self) -> f32 {
         self.fov_y_degrees
+    }
+
+    pub fn set_fov_y_degrees(&mut self, fov_y_degrees: f32) {
+        if fov_y_degrees.is_finite() {
+            self.fov_y_degrees = fov_y_degrees.clamp(1.0, 179.0);
+        }
     }
 
     /// Returns the vertical world-space span of a 2D orthographic camera.
@@ -73,7 +83,7 @@ impl Camera {
     }
 
     pub fn set_aspect_ratio(&mut self, aspect_ratio: f32) {
-        if aspect_ratio > 0.0 {
+        if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
             self.aspect_ratio = aspect_ratio;
         }
     }
@@ -84,6 +94,18 @@ impl Camera {
 
     pub fn far(&self) -> f32 {
         self.far
+    }
+
+    pub fn set_near(&mut self, near: f32) {
+        if near.is_finite() && near > 0.0 {
+            self.near = near.min((self.far - 0.001).max(0.001));
+        }
+    }
+
+    pub fn set_far(&mut self, far: f32) {
+        if far.is_finite() {
+            self.far = far.max(self.near + 0.001);
+        }
     }
 
     fn new_with_mode(aspect_ratio: f32, mode: CameraMode) -> Self {
@@ -125,5 +147,35 @@ impl Component for Camera {
             CameraMode::TwoD => vec![ComponentType::of::<Transform3D>()],
             CameraMode::ThreeD => vec![ComponentType::of::<Transform2D>()],
         }
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Projection", |ui| {
+            crate::core::components::ui::component_properties::draw_camera(ui, self, 0);
+        })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_setters_keep_camera_projection_values_valid() {
+        let mut camera = Camera::new_3d(16.0 / 9.0);
+        camera.set_fov_y_degrees(200.0);
+        camera.set_near(2.0);
+        camera.set_far(1.0);
+        camera.set_aspect_ratio(f32::NAN);
+
+        assert_eq!(camera.fov_y_degrees(), 179.0);
+        assert!(camera.near() > 0.0);
+        assert!(camera.far() > camera.near());
+        assert_eq!(camera.aspect_ratio(), 16.0 / 9.0);
+
+        camera.set_mode(CameraMode::TwoD);
+        camera.set_orthographic_size(4.0);
+        assert_eq!(camera.mode(), CameraMode::TwoD);
+        assert_eq!(camera.orthographic_size(), 4.0);
     }
 }

@@ -22,3 +22,17 @@ impl Component for Viewport {
         self
     }
 }
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ViewportScene;
+
+#[typetag::serde(name = "engine.viewport_scene")]
+impl Component for ViewportScene {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}

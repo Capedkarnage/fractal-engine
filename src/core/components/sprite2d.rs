@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{
     render::Texture,
-    scene::{Component, ComponentType},
+    scene::{Component, ComponentField, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -66,6 +66,11 @@ impl Sprite2D {
         self.image_path.as_deref()
     }
 
+    pub fn set_image_path(&mut self, image_path: Option<String>) {
+        self.image_path = image_path;
+        self.texture = None;
+    }
+
     pub fn texture(&self) -> Option<&Rc<Texture>> {
         self.texture.as_ref()
     }
@@ -91,6 +96,12 @@ impl Component for Sprite2D {
 
     fn incompatible_components(&self) -> Vec<ComponentType> {
         vec![ComponentType::of::<Transform3D>()]
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Sprite", |ui| {
+            crate::core::components::ui::component_properties::draw_sprite(ui, self);
+        })]
     }
 }
 

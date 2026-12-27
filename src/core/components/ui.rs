@@ -1,1155 +1,1620 @@
-use std::any::Any;
-
-use cgmath::Vector2;
+use egui::Ui;
 use serde::{Deserialize, Serialize};
-
-use crate::core::{
-    input::Input,
-    render::Texture,
-    scene::{Component, Object, Scene},
+use std::{
+    any::Any,
+    cell::RefCell,
+    path::{Component as PathComponent, Path, PathBuf},
+    rc::Rc,
 };
-use winit::event::MouseButton;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-/// One Roblox-style UDim value: a parent-relative fraction plus a pixel offset.
-pub struct UiDimension {
-    scale: f32,
-    offset: f32,
+use crate::core::scene::Scene;
+use crate::core::scene::{Component, ComponentField, Object};
+
+pub(crate) mod component_properties;
+mod script_tools;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockPanelKind {
+    Top,
+    Left,
+    Right,
+    Bottom,
+    Central,
 }
 
-impl UiDimension {
-    pub fn new(scale: f32, offset: f32) -> Self {
-        Self {
-            scale: finite_or(scale, 0.0),
-            offset: finite_or(offset, 0.0),
-        }
-    }
-
-    pub fn scale(&self) -> f32 {
-        self.scale
-    }
-
-    pub fn offset(&self) -> f32 {
-        self.offset
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-/// A pair of UDim values, used for both position and size.
-pub struct UiSize {
-    x: UiDimension,
-    y: UiDimension,
-}
-
-impl UiSize {
-    pub fn new(x: UiDimension, y: UiDimension) -> Self {
-        Self { x, y }
-    }
-
-    pub fn from_offset(width: f32, height: f32) -> Self {
-        Self::new(UiDimension::new(0.0, width), UiDimension::new(0.0, height))
-    }
-
-    pub fn from_scale(width: f32, height: f32) -> Self {
-        Self::new(UiDimension::new(width, 0.0), UiDimension::new(height, 0.0))
-    }
-
-    pub fn from_scale_and_offset(scale_x: f32, scale_y: f32, offset_x: f32, offset_y: f32) -> Self {
-        Self::new(
-            UiDimension::new(scale_x, offset_x),
-            UiDimension::new(scale_y, offset_y),
-        )
-    }
-
-    pub fn x(&self) -> UiDimension {
-        self.x
-    }
-
-    pub fn y(&self) -> UiDimension {
-        self.y
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-/// Screen-space layout shared by UI widgets on the same object.
-///
-/// Scale is relative to the parent rectangle (the window for scene roots);
-/// offsets are pixels. The normalized anchor point is placed at the position.
-pub struct UiLayout {
-    position: UiSize,
-    size: UiSize,
-    #[serde(default)]
-    anchor_point: Option<Vector2<f32>>,
-    z_index: i32,
-    visible: bool,
-}
-
-impl UiLayout {
-    pub fn new(position: UiSize, size: UiSize) -> Self {
-        Self {
-            position,
-            size,
-            anchor_point: None,
-            z_index: 0,
-            visible: true,
-        }
-    }
-
-    pub fn position(&self) -> UiSize {
-        self.position
-    }
-
-    pub fn set_position(&mut self, position: UiSize) {
-        self.position = position;
-    }
-
-    pub fn size(&self) -> UiSize {
-        self.size
-    }
-
-    pub fn set_size(&mut self, size: UiSize) {
-        self.size = size;
-    }
-
-    pub fn anchor_point(&self) -> Vector2<f32> {
-        let anchor_point = self.anchor_point.unwrap_or_else(|| Vector2::new(0.0, 0.0));
-        Vector2::new(
-            finite_or(anchor_point.x, 0.0).clamp(0.0, 1.0),
-            finite_or(anchor_point.y, 0.0).clamp(0.0, 1.0),
-        )
-    }
-
-    /// Sets the normalized point of this element that is placed at its position.
-    pub fn set_anchor_point(&mut self, anchor_point: Vector2<f32>) {
-        self.anchor_point = Some(Vector2::new(
-            finite_or(anchor_point.x, 0.0).clamp(0.0, 1.0),
-            finite_or(anchor_point.y, 0.0).clamp(0.0, 1.0),
-        ));
-    }
-
-    pub fn clear_anchor_point(&mut self) {
-        self.anchor_point = None;
-    }
-
-    pub fn z_index(&self) -> i32 {
-        self.z_index
-    }
-
-    pub fn set_z_index(&mut self, z_index: i32) {
-        self.z_index = z_index;
-    }
-
-    pub fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    pub fn set_visible(&mut self, visible: bool) {
-        self.visible = visible;
-    }
-}
-
-impl Default for UiLayout {
-    fn default() -> Self {
-        Self::new(UiSize::default(), UiSize::default())
-    }
-}
-
-#[typetag::serde(name = "engine.ui_layout")]
-impl Component for UiLayout {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct UiFrame {
-    color: [f32; 4],
-}
-
-impl UiFrame {
-    pub fn new(color: [f32; 4]) -> Self {
-        Self {
-            color: sanitize_color(color),
-        }
-    }
-
-    pub fn color(&self) -> [f32; 4] {
-        sanitize_color(self.color)
-    }
-
-    pub fn set_color(&mut self, color: [f32; 4]) {
-        self.color = sanitize_color(color);
-    }
-}
-
-#[typetag::serde(name = "engine.ui_frame")]
-impl Component for UiFrame {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn required_components(&self) -> Vec<crate::core::scene::ComponentType> {
-        vec![crate::core::scene::ComponentType::of::<UiLayout>()]
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct UiImage {
-    image_path: String,
-    tint: [f32; 4],
-    #[serde(skip)]
-    texture: Option<std::rc::Rc<Texture>>,
-}
-
-impl UiImage {
-    pub fn new(image_path: impl Into<String>) -> Self {
-        Self {
-            image_path: image_path.into(),
-            tint: [1.0; 4],
-            texture: None,
-        }
-    }
-
-    pub fn image_path(&self) -> &str {
-        &self.image_path
-    }
-
-    pub fn tint(&self) -> [f32; 4] {
-        sanitize_color(self.tint)
-    }
-
-    pub fn set_tint(&mut self, tint: [f32; 4]) {
-        self.tint = sanitize_color(tint);
-    }
-
-    pub fn texture(&self) -> Option<&std::rc::Rc<Texture>> {
-        self.texture.as_ref()
-    }
-
-    pub fn set_texture(&mut self, texture: std::rc::Rc<Texture>) {
-        self.texture = Some(texture);
-    }
-}
-
-#[typetag::serde(name = "engine.ui_image")]
-impl Component for UiImage {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn required_components(&self) -> Vec<crate::core::scene::ComponentType> {
-        vec![crate::core::scene::ComponentType::of::<UiLayout>()]
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-/// Displays the `Viewport` on this object in its `UiLayout` rectangle.
-pub struct UiViewport;
-
-impl UiViewport {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-#[typetag::serde(name = "engine.ui_viewport")]
-impl Component for UiViewport {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn required_components(&self) -> Vec<crate::core::scene::ComponentType> {
-        vec![
-            crate::core::scene::ComponentType::of::<UiLayout>(),
-            crate::core::scene::ComponentType::of::<crate::core::components::viewport::Viewport>(),
-        ]
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-/// A screen-space label rendered with an antialiased TrueType font.
-pub struct UiText {
-    text: String,
-    color: [f32; 4],
-    text_size: f32,
-    #[serde(default)]
-    font_path: Option<String>,
-}
-
-impl UiText {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            color: [1.0; 4],
-            text_size: 16.0,
-            font_path: None,
-        }
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
-    }
-
-    pub fn color(&self) -> [f32; 4] {
-        sanitize_color(self.color)
-    }
-
-    pub fn set_color(&mut self, color: [f32; 4]) {
-        self.color = sanitize_color(color);
-    }
-
-    pub fn text_size(&self) -> f32 {
-        finite_or(self.text_size, 16.0).max(1.0)
-    }
-
-    pub fn set_text_size(&mut self, text_size: f32) {
-        self.text_size = finite_or(text_size, 16.0).max(1.0);
-    }
-
-    /// Returns the font asset path, or `None` for the built-in Inter font.
-    pub fn font_path(&self) -> Option<&str> {
-        self.font_path.as_deref()
-    }
-
-    /// Selects a TrueType font asset under `res/`.
-    ///
-    /// Fonts referenced by a loaded scene or created during game initialization
-    /// are preloaded by the engine.
-    pub fn set_font_path(&mut self, font_path: impl Into<String>) {
-        self.font_path = Some(font_path.into());
-    }
-
-    pub fn clear_font_path(&mut self) {
-        self.font_path = None;
-    }
-}
-
-#[typetag::serde(name = "engine.ui_text")]
-impl Component for UiText {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn required_components(&self) -> Vec<crate::core::scene::ComponentType> {
-        vec![crate::core::scene::ComponentType::of::<UiLayout>()]
-    }
-}
-
-fn sanitize_color(color: [f32; 4]) -> [f32; 4] {
-    color.map(|value| finite_or(value, 1.0).clamp(0.0, 1.0))
-}
-
-fn finite_or(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
-}
-
-fn resolve_dimension(dimension: UiDimension, parent_size: f32) -> f32 {
-    finite_or(dimension.scale(), 0.0) * parent_size + finite_or(dimension.offset(), 0.0)
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-/// A Roblox-style interactive text button.
-pub struct UiButton {
-    background_color: [f32; 4],
-    hover_color: [f32; 4],
-    pressed_color: [f32; 4],
-    disabled_color: [f32; 4],
-
-    enabled: bool,
-
-    // Runtime interaction state; not serialized.
-    #[serde(skip)]
-    hovered: bool,
-
-    #[serde(skip)]
-    pressed: bool,
-}
-
-impl UiButton {
-    pub fn new() -> Self {
-        Self {
-            background_color: [0.20, 0.45, 0.85, 1.0],
-            hover_color: [0.28, 0.55, 0.95, 1.0],
-            pressed_color: [0.12, 0.32, 0.68, 1.0],
-            disabled_color: [0.35, 0.35, 0.35, 1.0],
-
-            enabled: true,
-            hovered: false,
-            pressed: false,
-        }
-    }
-
-    pub fn set_background_color(&mut self, color: [f32; 4]) {
-        self.background_color = sanitize_color(color);
-    }
-
-    pub fn set_hover_color(&mut self, color: [f32; 4]) {
-        self.hover_color = sanitize_color(color);
-    }
-
-    pub fn set_pressed_color(&mut self, color: [f32; 4]) {
-        self.pressed_color = sanitize_color(color);
-    }
-
-    pub fn set_disabled_color(&mut self, color: [f32; 4]) {
-        self.disabled_color = sanitize_color(color);
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-
-        if !enabled {
-            self.hovered = false;
-            self.pressed = false;
-        }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn set_hovered(&mut self, hovered: bool) {
-        self.hovered = self.enabled && hovered;
-    }
-
-    pub fn is_hovered(&self) -> bool {
-        self.hovered
-    }
-
-    pub fn set_pressed(&mut self, pressed: bool) {
-        self.pressed = self.enabled && pressed;
-    }
-
-    pub fn is_pressed(&self) -> bool {
-        self.pressed
-    }
-
-    pub fn update_input(&mut self, input: &crate::core::input::Input, rect: UiRect) -> bool {
-        self.update_input_with_hit(input, rect.into(), true)
-    }
-
-    pub(crate) fn update_input_with_hit(
-        &mut self,
-        input: &Input,
-        rect: UiRectF,
-        is_topmost: bool,
-    ) -> bool {
-        if !self.enabled {
-            self.hovered = false;
-            self.pressed = false;
-            return false;
-        }
-
-        let cursor = input.cursor_position();
-
-        let inside = cursor
-            .map(|position| is_topmost && rect.contains(position))
-            .unwrap_or(false);
-
-        // Hover state
-        self.hovered = inside;
-
-        // Mouse down inside button
-        if input.was_mouse_button_just_pressed(MouseButton::Left) {
-            self.pressed = inside;
-        }
-
-        // Mouse release
-        let clicked =
-            input.was_mouse_button_just_released(MouseButton::Left) && self.pressed && inside;
-
-        if input.was_mouse_button_just_released(MouseButton::Left) {
-            self.pressed = false;
-        }
-
-        // Cancel pressed state if mouse is no longer held.
-        if !input.is_mouse_button_pressed(MouseButton::Left) {
-            if !input.was_mouse_button_just_pressed(MouseButton::Left) {
-                self.pressed = false;
-            }
-        }
-
-        clicked
-    }
-
-    /// Returns the background color for the current button state.
-    pub fn background_color(&self) -> [f32; 4] {
-        if !self.enabled {
-            sanitize_color(self.disabled_color)
-        } else if self.pressed {
-            sanitize_color(self.pressed_color)
-        } else if self.hovered {
-            sanitize_color(self.hover_color)
-        } else {
-            sanitize_color(self.background_color)
-        }
-    }
-}
-
-#[typetag::serde(name = "engine.ui_button")]
-impl Component for UiButton {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn required_components(&self) -> Vec<crate::core::scene::ComponentType> {
-        vec![crate::core::scene::ComponentType::of::<UiLayout>()]
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct UiRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-impl UiRect {
-    pub fn contains(&self, point: Vector2<f64>) -> bool {
-        point.x >= self.x
-            && point.y >= self.y
-            && point.x < self.x + self.width
-            && point.y < self.y + self.height
-    }
-
-    pub fn intersection(self, other: Self) -> Self {
-        let x = self.x.max(other.x);
-        let y = self.y.max(other.y);
-        let right = (self.x + self.width).min(other.x + other.width);
-        let bottom = (self.y + self.height).min(other.y + other.height);
-        Self {
-            x,
-            y,
-            width: (right - x).max(0.0),
-            height: (bottom - y).max(0.0),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct UiRectF {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl UiRectF {
-    pub(crate) fn contains(&self, point: Vector2<f64>) -> bool {
-        point.x >= self.x as f64
-            && point.y >= self.y as f64
-            && point.x < (self.x + self.width) as f64
-            && point.y < (self.y + self.height) as f64
-    }
-
-    pub(crate) fn intersection(self, other: Self) -> Self {
-        let x = self.x.max(other.x);
-        let y = self.y.max(other.y);
-        let right = (self.x + self.width).min(other.x + other.width);
-        let bottom = (self.y + self.height).min(other.y + other.height);
-        Self {
-            x,
-            y,
-            width: (right - x).max(0.0),
-            height: (bottom - y).max(0.0),
-        }
-    }
-
-    fn translated(self, offset: Vector2<f32>) -> Self {
-        Self {
-            x: self.x + offset.x,
-            y: self.y + offset.y,
-            ..self
-        }
-    }
-
-    fn inset(self, padding: UiPadding) -> Self {
-        let left = finite_or(padding.left, 0.0).max(0.0);
-        let top = finite_or(padding.top, 0.0).max(0.0);
-        let right = finite_or(padding.right, 0.0).max(0.0);
-        let bottom = finite_or(padding.bottom, 0.0).max(0.0);
-        Self {
-            x: self.x + left,
-            y: self.y + top,
-            width: (self.width - left - right).max(0.0),
-            height: (self.height - top - bottom).max(0.0),
-        }
-    }
-}
-
-impl From<UiRect> for UiRectF {
-    fn from(rect: UiRect) -> Self {
-        Self {
-            x: rect.x as f32,
-            y: rect.y as f32,
-            width: rect.width as f32,
-            height: rect.height as f32,
-        }
-    }
-}
-
-impl UiLayout {
-    pub fn screen_rect(&self, parent: UiRect) -> UiRect {
-        resolve_layout_rect(self, parent)
-    }
-}
-
-pub fn resolve_layout_rect(layout: &UiLayout, parent: UiRect) -> UiRect {
-    let size = layout.size();
-    let position = layout.position();
-    let width = (finite_or(size.x().scale(), 0.0) as f64 * parent.width
-        + finite_or(size.x().offset(), 0.0) as f64)
-        .max(0.0);
-    let height = (finite_or(size.y().scale(), 0.0) as f64 * parent.height
-        + finite_or(size.y().offset(), 0.0) as f64)
-        .max(0.0);
-    let anchor = layout.anchor_point();
-    UiRect {
-        x: parent.x
-            + finite_or(position.x().scale(), 0.0) as f64 * parent.width
-            + finite_or(position.x().offset(), 0.0) as f64
-            - width * anchor.x as f64,
-        y: parent.y
-            + finite_or(position.y().scale(), 0.0) as f64 * parent.height
-            + finite_or(position.y().offset(), 0.0) as f64
-            - height * anchor.y as f64,
-        width,
-        height,
-    }
-}
-
-fn resolve_layout_rect_f32(layout: &UiLayout, parent: UiRectF) -> UiRectF {
-    let size = layout.size();
-    let position = layout.position();
-    let width = resolve_dimension(size.x(), parent.width).max(0.0);
-    let height = resolve_dimension(size.y(), parent.height).max(0.0);
-    let anchor = layout.anchor_point();
-    UiRectF {
-        x: parent.x + resolve_dimension(position.x(), parent.width) - width * anchor.x,
-        y: parent.y + resolve_dimension(position.y(), parent.height) - height * anchor.y,
-        width,
-        height,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-/// Pixel insets applied before a container lays out its children.
-pub struct UiPadding {
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-    pub left: f32,
-}
-
-impl UiPadding {
-    pub fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
-        Self {
-            top: finite_or(top, 0.0),
-            right: finite_or(right, 0.0),
-            bottom: finite_or(bottom, 0.0),
-            left: finite_or(left, 0.0),
-        }
-    }
-}
-
-#[typetag::serde(name = "engine.ui_padding")]
-impl Component for UiPadding {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-/// Direction used by a [`UiListLayout`].
-pub enum UiListDirection {
-    Horizontal,
-    #[default]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum EguiWidgetKind {
+    Panel {
+        title: String,
+    },
     Vertical,
+    Horizontal,
+    ScrollArea,
+    Grid {
+        columns: usize,
+    },
+    Label {
+        text: String,
+    },
+    Button {
+        text: String,
+    },
+    ToggleButton {
+        text: String,
+        selected: bool,
+    },
+    MenuButton {
+        text: String,
+    },
+    TextInput {
+        text: String,
+        hint: String,
+    },
+    Separator,
+    EditorRoot,
+    DockPanel {
+        position: DockPanelKind,
+    },
+    Toolbar,
+    SceneTree {
+        create_child_for: Option<usize>,
+        delete_object: Option<usize>,
+    },
+    FileExplorer {
+        current_directory: String,
+    },
+    Inspector,
+    Console {
+        lines: Vec<String>,
+        #[serde(default)]
+        fps: f32,
+        #[serde(default)]
+        min_fps: f32,
+        #[serde(default)]
+        max_fps: f32,
+        #[serde(default)]
+        average_fps: f32,
+        #[serde(default)]
+        frame_time_ms: f32,
+        #[serde(default)]
+        min_frame_time_ms: f32,
+        #[serde(default)]
+        max_frame_time_ms: f32,
+        #[serde(default)]
+        average_frame_time_ms: f32,
+    },
+    ComponentPicker {
+        options: Vec<String>,
+        search: String,
+        selected_component: Option<String>,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-/// Cross-axis alignment used by a [`UiListLayout`].
-pub enum UiAlignment {
-    #[default]
-    Start,
-    Center,
-    End,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConsolePerformance {
+    pub fps: f32,
+    pub min_fps: f32,
+    pub max_fps: f32,
+    pub average_fps: f32,
+    pub frame_time_ms: f32,
+    pub min_frame_time_ms: f32,
+    pub max_frame_time_ms: f32,
+    pub average_frame_time_ms: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-/// Positions child layouts sequentially along one axis.
-pub struct UiListLayout {
-    direction: UiListDirection,
-    spacing: UiDimension,
-    alignment: UiAlignment,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EguiWidget {
+    kind: EguiWidgetKind,
+    #[serde(default)]
+    excluded_root_names: Vec<String>,
+    #[serde(default)]
+    component_options: Vec<String>,
+    #[serde(default)]
+    component_search: String,
+    #[serde(default)]
+    component_menu_open: bool,
+    #[serde(skip)]
+    pending_create_root: bool,
+    #[serde(skip)]
+    pending_selected_component: Option<String>,
+    #[serde(skip)]
+    pending_rename: Option<(usize, String)>,
+    #[serde(skip)]
+    rename_edit_identity: Option<usize>,
+    #[serde(skip)]
+    rename_edit_value: String,
+    #[serde(skip)]
+    rename_edit_dirty: bool,
+    #[serde(skip)]
+    pending_remove_component: Option<String>,
+    #[serde(skip)]
+    pending_reparent: Option<(usize, Option<usize>)>,
+    #[serde(skip)]
+    pending_mesh_asset: Option<String>,
+    #[serde(skip)]
+    pending_prefab_asset: Option<String>,
+    #[serde(skip)]
+    pending_asset_refresh: bool,
+    #[serde(skip)]
+    script_tools: script_tools::ScriptToolsHandle,
 }
 
-impl UiListLayout {
-    pub fn new(direction: UiListDirection) -> Self {
-        Self {
-            direction,
-            spacing: UiDimension::default(),
-            alignment: UiAlignment::Start,
-        }
-    }
-    pub fn direction(&self) -> UiListDirection {
-        self.direction
-    }
-    pub fn set_spacing(&mut self, spacing: UiDimension) {
-        self.spacing = spacing;
-    }
-    pub fn spacing(&self) -> UiDimension {
-        self.spacing
-    }
-    pub fn set_alignment(&mut self, alignment: UiAlignment) {
-        self.alignment = alignment;
-    }
-    pub fn alignment(&self) -> UiAlignment {
-        self.alignment
-    }
-}
-
-#[typetag::serde(name = "engine.ui_list_layout")]
-impl Component for UiListLayout {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-/// Places child layouts in row-major cells with a fixed cell size.
-pub struct UiGridLayout {
-    cell_size: UiSize,
-    cell_padding: UiSize,
-}
-
-impl UiGridLayout {
-    pub fn new(cell_size: UiSize) -> Self {
-        Self {
-            cell_size,
-            cell_padding: UiSize::from_offset(0.0, 0.0),
-        }
-    }
-    pub fn cell_size(&self) -> UiSize {
-        self.cell_size
-    }
-    pub fn set_cell_padding(&mut self, padding: Vector2<f32>) {
-        self.set_cell_padding_size(UiSize::from_offset(
-            finite_or(padding.x, 0.0).max(0.0),
-            finite_or(padding.y, 0.0).max(0.0),
-        ));
-    }
-    pub fn set_cell_padding_scale(&mut self, padding: Vector2<f32>) {
-        self.set_cell_padding_size(UiSize::from_scale(
-            finite_or(padding.x, 0.0).max(0.0),
-            finite_or(padding.y, 0.0).max(0.0),
-        ));
-    }
-    pub fn set_cell_padding_size(&mut self, padding: UiSize) {
-        self.cell_padding = padding;
-    }
-    pub fn cell_padding(&self) -> Vector2<f32> {
-        Vector2::new(
-            self.cell_padding.x().offset(),
-            self.cell_padding.y().offset(),
-        )
-    }
-    pub fn cell_padding_size(&self) -> UiSize {
-        self.cell_padding
-    }
-}
-
-#[typetag::serde(name = "engine.ui_grid_layout")]
-impl Component for UiGridLayout {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-/// Clips its children and scrolls the content in response to mouse-wheel input.
-pub struct UiScrollFrame {
-    canvas_size: UiSize,
-    #[serde(skip, default = "zero_scroll_offset")]
-    scroll_offset: Vector2<f32>,
-    scroll_speed: f32,
-}
-
-fn zero_scroll_offset() -> Vector2<f32> {
-    Vector2::new(0.0, 0.0)
-}
-
-impl UiScrollFrame {
-    pub fn new(canvas_size: UiSize) -> Self {
-        Self {
-            canvas_size,
-            scroll_offset: Vector2::new(0.0, 0.0),
-            scroll_speed: 32.0,
-        }
-    }
-    pub fn canvas_size(&self) -> UiSize {
-        self.canvas_size
-    }
-    pub fn set_canvas_size(&mut self, size: UiSize) {
-        self.canvas_size = size;
-    }
-    pub fn scroll_offset(&self) -> Vector2<f32> {
-        self.scroll_offset
-    }
-    pub fn set_scroll_offset(&mut self, offset: Vector2<f32>) {
-        self.scroll_offset = Vector2::new(
-            finite_or(offset.x, 0.0).max(0.0),
-            finite_or(offset.y, 0.0).max(0.0),
-        );
-    }
-    pub fn set_scroll_speed(&mut self, speed: f32) {
-        self.scroll_speed = finite_or(speed, 32.0).max(0.0);
-    }
-    pub fn scroll_speed(&self) -> f32 {
-        finite_or(self.scroll_speed, 32.0).max(0.0)
+impl EguiWidget {
+    pub fn panel(title: impl Into<String>) -> Self {
+        Self::new(EguiWidgetKind::Panel {
+            title: title.into(),
+        })
     }
 
-    fn clamp_offset(&mut self, viewport: Vector2<f32>) {
-        let max_x = (resolve_dimension(self.canvas_size.x(), viewport.x) - viewport.x).max(0.0);
-        let max_y = (resolve_dimension(self.canvas_size.y(), viewport.y) - viewport.y).max(0.0);
-        self.scroll_offset.x = finite_or(self.scroll_offset.x, 0.0).clamp(0.0, max_x);
-        self.scroll_offset.y = finite_or(self.scroll_offset.y, 0.0).clamp(0.0, max_y);
+    pub fn vertical() -> Self {
+        Self::new(EguiWidgetKind::Vertical)
     }
 
-    pub(crate) fn apply_wheel(&mut self, input: &Input, viewport: UiRectF) {
-        let delta = input.scroll_delta();
-        self.scroll_offset.x -= delta.x * self.scroll_speed();
-        self.scroll_offset.y -= delta.y * self.scroll_speed();
-        self.clamp_offset(Vector2::new(viewport.width, viewport.height));
+    pub fn horizontal() -> Self {
+        Self::new(EguiWidgetKind::Horizontal)
     }
-}
 
-#[typetag::serde(name = "engine.ui_scroll_frame")]
-impl Component for UiScrollFrame {
-    fn as_any(&self) -> &dyn Any {
-        self
+    pub fn scroll_area() -> Self {
+        Self::new(EguiWidgetKind::ScrollArea)
     }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+
+    pub fn grid(columns: usize) -> Self {
+        Self::new(EguiWidgetKind::Grid { columns })
     }
-}
 
-#[derive(Clone)]
-pub(crate) struct UiNode {
-    pub object: Object,
-    pub rect: UiRectF,
-    pub clip_rect: UiRectF,
-    pub visible: bool,
-    pub z_index: i32,
-    pub order: usize,
-}
+    pub fn label(text: impl Into<String>) -> Self {
+        Self::new(EguiWidgetKind::Label { text: text.into() })
+    }
 
-pub(crate) fn collect_ui_nodes(scene: &Scene, surface: UiRectF) -> Vec<UiNode> {
-    fn visit(
-        object: &Object,
-        parent_rect: UiRectF,
-        parent_clip: UiRectF,
-        parent_visible: bool,
-        parent_z: i32,
-        child_rect_override: Option<UiRectF>,
-        order: &mut usize,
-        output: &mut Vec<UiNode>,
-    ) {
-        let mut rect = child_rect_override.unwrap_or(parent_rect);
-        let mut visible = parent_visible;
-        let mut z_index = parent_z;
-        if object
-            .component_status::<UiLayout>()
-            .is_some_and(|status| status.is_active())
-            && let Some(layout) = object.get_component::<UiLayout>()
+    pub fn button(text: impl Into<String>) -> Self {
+        Self::new(EguiWidgetKind::Button { text: text.into() })
+    }
+
+    pub fn toggle_button(text: impl Into<String>, selected: bool) -> Self {
+        Self::new(EguiWidgetKind::ToggleButton {
+            text: text.into(),
+            selected,
+        })
+    }
+
+    pub fn menu_button(text: impl Into<String>) -> Self {
+        Self::new(EguiWidgetKind::MenuButton { text: text.into() })
+    }
+
+    pub fn text_input(hint: impl Into<String>) -> Self {
+        Self::new(EguiWidgetKind::TextInput {
+            text: String::new(),
+            hint: hint.into(),
+        })
+    }
+
+    pub fn separator() -> Self {
+        Self::new(EguiWidgetKind::Separator)
+    }
+
+    pub fn editor_root() -> Self {
+        Self::new(EguiWidgetKind::EditorRoot)
+    }
+
+    pub fn dock_panel(position: DockPanelKind) -> Self {
+        Self::new(EguiWidgetKind::DockPanel { position })
+    }
+
+    pub fn toolbar() -> Self {
+        Self::new(EguiWidgetKind::Toolbar)
+    }
+
+    pub fn scene_tree() -> Self {
+        Self::scene_tree_excluding_roots(Vec::new())
+    }
+
+    pub fn scene_tree_excluding_roots(excluded_root_names: Vec<String>) -> Self {
+        let mut widget = Self::new(EguiWidgetKind::SceneTree {
+            create_child_for: None,
+            delete_object: None,
+        });
+        widget.excluded_root_names = excluded_root_names;
+        widget
+    }
+
+    pub fn file_explorer() -> Self {
+        Self::new(EguiWidgetKind::FileExplorer {
+            current_directory: String::new(),
+        })
+    }
+
+    pub fn inspector() -> Self {
+        Self::new(EguiWidgetKind::Inspector)
+    }
+
+    pub fn set_component_options(&mut self, options: Vec<String>) {
+        self.component_options = options;
+    }
+
+    pub fn component_options(&self) -> &[String] {
+        &self.component_options
+    }
+
+    pub fn excluded_root_names(&self) -> &[String] {
+        &self.excluded_root_names
+    }
+
+    pub fn set_excluded_root_names(&mut self, names: Vec<String>) {
+        self.excluded_root_names = names;
+    }
+
+    pub fn set_toggle_button_selected(&mut self, selected: bool) {
+        if let EguiWidgetKind::ToggleButton {
+            selected: current, ..
+        } = &mut self.kind
         {
-            visible &= layout.is_visible();
-            z_index = z_index.saturating_add(layout.z_index());
-            if visible && child_rect_override.is_none() {
-                rect = resolve_layout_rect_f32(&layout, parent_rect);
-            }
-        }
-        let mut clip = parent_clip;
-        if let Some(scroll) = object.get_component::<UiScrollFrame>() {
-            clip = clip.intersection(rect);
-            drop(scroll);
-        }
-        output.push(UiNode {
-            object: object.clone_handle(),
-            rect,
-            clip_rect: clip,
-            visible,
-            z_index,
-            order: *order,
-        });
-        *order += 1;
-
-        let mut content = rect;
-        if let Some(padding) = object.get_component::<UiPadding>() {
-            content = content.inset(*padding);
-        }
-        let children: Vec<_> = object.children().collect();
-        let scroll_offset = object
-            .get_component::<UiScrollFrame>()
-            .map(|scroll| scroll.scroll_offset())
-            .unwrap_or(Vector2::new(0.0, 0.0));
-        content = content.translated(-scroll_offset);
-        let list = object.get_component::<UiListLayout>().map(|layout| *layout);
-        let grid = object.get_component::<UiGridLayout>().map(|layout| *layout);
-        let spacing = list
-            .map(|layout| {
-                let dimension = layout.spacing();
-                match layout.direction() {
-                    UiListDirection::Horizontal => resolve_dimension(dimension, content.width),
-                    UiListDirection::Vertical => resolve_dimension(dimension, content.height),
-                }
-            })
-            .unwrap_or(0.0);
-        let mut cursor = 0.0;
-        let cell = grid.map(|layout| {
-            let size = layout.cell_size();
-            Vector2::new(
-                resolve_dimension(size.x(), content.width).max(0.0),
-                resolve_dimension(size.y(), content.height).max(0.0),
-            )
-        });
-        let mut grid_column = 0usize;
-        let grid_padding = grid
-            .map(|layout| {
-                let padding = layout.cell_padding_size();
-                Vector2::new(
-                    resolve_dimension(padding.x(), content.width).max(0.0),
-                    resolve_dimension(padding.y(), content.height).max(0.0),
-                )
-            })
-            .unwrap_or(Vector2::new(0.0, 0.0));
-        let columns = cell
-            .map(|cell| {
-                ((content.width + grid_padding.x) / (cell.x + grid_padding.x).max(1.0))
-                    .floor()
-                    .max(1.0) as usize
-            })
-            .unwrap_or(1);
-        for child in children {
-            let layout = child.get_component::<UiLayout>();
-            let mut child_rect = layout
-                .as_ref()
-                .map(|layout| resolve_layout_rect_f32(layout, content));
-            if let Some(cell) = cell {
-                let row = grid_column / columns;
-                let column = grid_column % columns;
-                let cell_rect = UiRectF {
-                    x: content.x + column as f32 * (cell.x + grid_padding.x),
-                    y: content.y + row as f32 * (cell.y + grid_padding.y),
-                    width: cell.x,
-                    height: cell.y,
-                };
-                child_rect = Some(cell_rect);
-                grid_column += 1;
-            } else if let Some(list_layout) = list
-                && let Some(mut item) = child_rect
-            {
-                match list_layout.direction() {
-                    UiListDirection::Vertical => {
-                        item.y = content.y + cursor;
-                        item.x = match list_layout.alignment() {
-                            UiAlignment::Start => content.x,
-                            UiAlignment::Center => content.x + (content.width - item.width) * 0.5,
-                            UiAlignment::End => content.x + content.width - item.width,
-                        };
-                        cursor += item.height + spacing;
-                    }
-                    UiListDirection::Horizontal => {
-                        item.x = content.x + cursor;
-                        item.y = match list_layout.alignment() {
-                            UiAlignment::Start => content.y,
-                            UiAlignment::Center => content.y + (content.height - item.height) * 0.5,
-                            UiAlignment::End => content.y + content.height - item.height,
-                        };
-                        cursor += item.width + spacing;
-                    }
-                }
-                child_rect = Some(item);
-            }
-            visit(
-                &child, content, clip, visible, z_index, child_rect, order, output,
-            );
+            *current = selected;
         }
     }
 
-    let mut output = Vec::new();
-    let mut order = 0;
-    for root in scene.objects() {
-        visit(
-            &root,
-            surface,
-            surface,
-            true,
-            0,
-            None,
-            &mut order,
-            &mut output,
+    pub fn set_console_fps(&mut self, fps: f32) {
+        if let EguiWidgetKind::Console { fps: current, .. } = &mut self.kind
+            && fps.is_finite()
+        {
+            *current = fps.max(0.0);
+        }
+    }
+
+    pub fn set_console_performance(&mut self, performance: ConsolePerformance) {
+        if let EguiWidgetKind::Console {
+            fps,
+            min_fps,
+            max_fps,
+            average_fps,
+            frame_time_ms,
+            min_frame_time_ms,
+            max_frame_time_ms,
+            average_frame_time_ms,
+            ..
+        } = &mut self.kind
+        {
+            *fps = valid_nonnegative(performance.fps);
+            *min_fps = valid_nonnegative(performance.min_fps);
+            *max_fps = valid_nonnegative(performance.max_fps);
+            *average_fps = valid_nonnegative(performance.average_fps);
+            *frame_time_ms = valid_nonnegative(performance.frame_time_ms);
+            *min_frame_time_ms = valid_nonnegative(performance.min_frame_time_ms);
+            *max_frame_time_ms = valid_nonnegative(performance.max_frame_time_ms);
+            *average_frame_time_ms = valid_nonnegative(performance.average_frame_time_ms);
+        }
+    }
+
+    pub fn console() -> Self {
+        Self::new(EguiWidgetKind::Console {
+            lines: Vec::new(),
+            fps: 0.0,
+            min_fps: 0.0,
+            max_fps: 0.0,
+            average_fps: 0.0,
+            frame_time_ms: 0.0,
+            min_frame_time_ms: 0.0,
+            max_frame_time_ms: 0.0,
+            average_frame_time_ms: 0.0,
+        })
+    }
+
+    pub fn component_picker(options: Vec<String>) -> Self {
+        Self::new(EguiWidgetKind::ComponentPicker {
+            options,
+            search: String::new(),
+            selected_component: None,
+        })
+    }
+
+    pub fn kind(&self) -> &EguiWidgetKind {
+        &self.kind
+    }
+
+    pub fn kind_mut(&mut self) -> &mut EguiWidgetKind {
+        &mut self.kind
+    }
+
+    pub fn text_value(&self) -> Option<&str> {
+        match &self.kind {
+            EguiWidgetKind::TextInput { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn set_label_text(&mut self, text: impl Into<String>) {
+        if let EguiWidgetKind::Label { text: label } = &mut self.kind {
+            *label = text.into();
+        }
+    }
+
+    pub fn take_create_child_request(&mut self) -> Option<usize> {
+        match &mut self.kind {
+            EguiWidgetKind::SceneTree {
+                create_child_for, ..
+            } => create_child_for.take(),
+            _ => None,
+        }
+    }
+
+    pub fn take_create_root_request(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_create_root, false)
+    }
+
+    pub fn take_delete_object_request(&mut self) -> Option<usize> {
+        match &mut self.kind {
+            EguiWidgetKind::SceneTree { delete_object, .. } => delete_object.take(),
+            _ => None,
+        }
+    }
+
+    pub fn take_reparent_request(&mut self) -> Option<(usize, Option<usize>)> {
+        self.pending_reparent.take()
+    }
+
+    pub fn take_mesh_asset_request(&mut self) -> Option<String> {
+        self.pending_mesh_asset.take()
+    }
+
+    pub fn take_prefab_asset_request(&mut self) -> Option<String> {
+        self.pending_prefab_asset.take()
+    }
+
+    pub fn take_asset_refresh_request(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_asset_refresh, false)
+    }
+
+    pub fn take_selected_component(&mut self) -> Option<String> {
+        match &mut self.kind {
+            EguiWidgetKind::ComponentPicker {
+                selected_component, ..
+            } => selected_component.take(),
+            _ => self.pending_selected_component.take(),
+        }
+    }
+
+    pub fn take_rename_object_request(&mut self) -> Option<(usize, String)> {
+        self.pending_rename.take()
+    }
+
+    pub fn take_remove_component_request(&mut self) -> Option<String> {
+        self.pending_remove_component.take()
+    }
+
+    pub fn push_console_line(&mut self, line: impl Into<String>) {
+        if let EguiWidgetKind::Console { lines, .. } = &mut self.kind {
+            lines.push(line.into());
+            if lines.len() > 500 {
+                lines.drain(..lines.len() - 500);
+            }
+        }
+    }
+
+    fn new(kind: EguiWidgetKind) -> Self {
+        Self {
+            kind,
+            excluded_root_names: Vec::new(),
+            component_options: Vec::new(),
+            component_search: String::new(),
+            component_menu_open: false,
+            pending_create_root: false,
+            pending_selected_component: None,
+            pending_rename: None,
+            rename_edit_identity: None,
+            rename_edit_value: String::new(),
+            rename_edit_dirty: false,
+            pending_remove_component: None,
+            pending_reparent: None,
+            pending_mesh_asset: None,
+            pending_prefab_asset: None,
+            pending_asset_refresh: false,
+            script_tools: Rc::new(RefCell::new(script_tools::ScriptTools::default())),
+        }
+    }
+}
+
+#[typetag::serde(name = "engine.egui_widget")]
+impl Component for EguiWidget {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Widget", |ui| {
+            component_properties::draw_egui_widget(ui, self, 0);
+        })]
+    }
+}
+
+pub(crate) fn draw_object(
+    ui: &mut Ui,
+    object: &Object,
+    scene: &Scene,
+    selected: &mut Option<Object>,
+    tree_root: Option<&Object>,
+    viewport_rect: &mut Option<egui::Rect>,
+) {
+    let widget = object
+        .get_component::<EguiWidget>()
+        .map(|widget| widget.kind().clone());
+    let children = object.children().collect::<Vec<_>>();
+
+    match widget {
+        Some(EguiWidgetKind::Panel { title }) => {
+            ui.group(|ui| {
+                ui.heading(title);
+                draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+            });
+        }
+        Some(EguiWidgetKind::Vertical) => {
+            ui.vertical(|ui| {
+                draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+            });
+        }
+        Some(EguiWidgetKind::Horizontal) => {
+            ui.horizontal_wrapped(|ui| {
+                draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+            });
+        }
+        Some(EguiWidgetKind::ScrollArea) => {
+            egui::ScrollArea::vertical()
+                .id_salt(object.identity())
+                .show(ui, |ui| {
+                    draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+                });
+        }
+        Some(EguiWidgetKind::Grid { columns }) => {
+            let columns = columns.max(1);
+            egui::Grid::new(ui.make_persistent_id(object.identity()))
+                .num_columns(columns)
+                .show(ui, |ui| {
+                    for (index, child) in children.iter().enumerate() {
+                        draw_object(ui, child, scene, selected, tree_root, viewport_rect);
+                        if (index + 1) % columns == 0 && index + 1 < children.len() {
+                            ui.end_row();
+                        }
+                    }
+                });
+        }
+        Some(EguiWidgetKind::Label { text }) => {
+            ui.label(text);
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::Button { text }) => {
+            if ui.button(text).clicked() {
+                object.activated().emit(&());
+            }
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::ToggleButton {
+            text,
+            selected: is_selected,
+        }) => {
+            if ui.selectable_label(is_selected, text).clicked() {
+                object.activated().emit(&());
+            }
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::MenuButton { text }) => {
+            ui.menu_button(text, |ui| {
+                draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+            });
+        }
+        Some(EguiWidgetKind::TextInput { .. }) => {
+            if let Some(mut widget) = object.get_component_mut::<EguiWidget>()
+                && let EguiWidgetKind::TextInput { text, hint } = widget.kind_mut()
+            {
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text(hint.as_str())
+                        .desired_width(140.0),
+                );
+            }
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::Separator) => {
+            ui.separator();
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::EditorRoot) => {
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::Toolbar) => {
+            draw_toolbar(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::DockPanel { position }) => {
+            let id = egui::IdSalt::new(object.identity());
+            match position {
+                DockPanelKind::Top => {
+                    egui::Panel::top(id).resizable(true).show(ui, |ui| {
+                        draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+                    });
+                }
+                DockPanelKind::Left => {
+                    egui::Panel::left(id)
+                        .default_size(250.0)
+                        .resizable(true)
+                        .show(ui, |ui| {
+                            draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+                        });
+                }
+                DockPanelKind::Right => {
+                    egui::Panel::right(id)
+                        .default_size(260.0)
+                        .resizable(true)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    draw_children(
+                                        ui,
+                                        &children,
+                                        scene,
+                                        selected,
+                                        tree_root,
+                                        viewport_rect,
+                                    )
+                                });
+                        });
+                }
+                DockPanelKind::Bottom => {
+                    egui::Panel::bottom(id)
+                        .default_size(180.0)
+                        .min_size(96.0)
+                        .max_size(320.0)
+                        .resizable(true)
+                        .show(ui, |ui| {
+                            draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+                        });
+                }
+                DockPanelKind::Central => {
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        *viewport_rect = Some(ui.max_rect());
+                        draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+                    });
+                }
+            }
+        }
+        Some(EguiWidgetKind::SceneTree { .. }) => {
+            draw_scene_tree(ui, object, scene, selected, tree_root);
+        }
+        Some(EguiWidgetKind::FileExplorer { .. }) => {
+            draw_file_explorer(ui, object);
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::Inspector) => {
+            if let Some(mut widget) = object
+                .get_component::<EguiWidget>()
+                .map(|widget| (*widget).clone())
+            {
+                draw_inspector(ui, object, selected.as_ref(), &mut widget);
+                if let Some(mut stored_widget) = object.get_component_mut::<EguiWidget>() {
+                    *stored_widget = widget;
+                }
+            }
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::Console {
+            lines,
+            fps,
+            min_fps,
+            max_fps,
+            average_fps,
+            frame_time_ms,
+            min_frame_time_ms,
+            max_frame_time_ms,
+            average_frame_time_ms,
+        }) => {
+            draw_console(
+                ui,
+                object,
+                &lines,
+                ConsolePerformance {
+                    fps,
+                    min_fps,
+                    max_fps,
+                    average_fps,
+                    frame_time_ms,
+                    min_frame_time_ms,
+                    max_frame_time_ms,
+                    average_frame_time_ms,
+                },
+            );
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        Some(EguiWidgetKind::ComponentPicker { .. }) => {
+            draw_component_picker(ui, object);
+            draw_children(ui, &children, scene, selected, tree_root, viewport_rect);
+        }
+        None => draw_children(ui, &children, scene, selected, tree_root, viewport_rect),
+    }
+}
+
+fn draw_children(
+    ui: &mut Ui,
+    children: &[Object],
+    scene: &Scene,
+    selected: &mut Option<Object>,
+    tree_root: Option<&Object>,
+    viewport_rect: &mut Option<egui::Rect>,
+) {
+    for child in children {
+        draw_object(ui, child, scene, selected, tree_root, viewport_rect);
+    }
+}
+
+fn draw_toolbar(
+    ui: &mut Ui,
+    children: &[Object],
+    scene: &Scene,
+    selected: &mut Option<Object>,
+    tree_root: Option<&Object>,
+    viewport_rect: &mut Option<egui::Rect>,
+) {
+    if children.len() < 2 {
+        draw_children(ui, children, scene, selected, tree_root, viewport_rect);
+        return;
+    }
+
+    let centered_group = &children[1];
+    let centered_children = centered_group.children().collect::<Vec<_>>();
+    let is_horizontal_group = centered_group
+        .get_component::<EguiWidget>()
+        .is_some_and(|widget| matches!(widget.kind(), EguiWidgetKind::Horizontal));
+    let button_widths = centered_children
+        .iter()
+        .map(|child| {
+            let Some(widget) = child.get_component::<EguiWidget>() else {
+                return ui.spacing().interact_size.x;
+            };
+            let EguiWidgetKind::Button { text } = widget.kind() else {
+                return ui.spacing().interact_size.x;
+            };
+            let font_id = ui.style().text_styles[&egui::TextStyle::Button].clone();
+            let text_color = ui.visuals().text_color();
+            let text_width = ui
+                .painter()
+                .layout_no_wrap(text.clone(), font_id, text_color)
+                .size()
+                .x;
+            (text_width + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x)
+        })
+        .sum::<f32>()
+        + ui.spacing().item_spacing.x * centered_children.len().saturating_sub(1) as f32;
+
+    ui.columns(3, |columns| {
+        draw_object(
+            &mut columns[0],
+            &children[0],
+            scene,
+            selected,
+            tree_root,
+            viewport_rect,
+        );
+        columns[1].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            if is_horizontal_group {
+                ui.horizontal(|ui| {
+                    ui.add_space(((ui.available_width() - button_widths) * 0.5).max(0.0));
+                    draw_children(
+                        ui,
+                        &centered_children,
+                        scene,
+                        selected,
+                        tree_root,
+                        viewport_rect,
+                    );
+                });
+            } else {
+                draw_object(
+                    ui,
+                    centered_group,
+                    scene,
+                    selected,
+                    tree_root,
+                    viewport_rect,
+                );
+            }
+        });
+        draw_children(
+            &mut columns[2],
+            &children[2..],
+            scene,
+            selected,
+            tree_root,
+            viewport_rect,
+        );
+    });
+}
+
+fn draw_scene_tree(
+    ui: &mut Ui,
+    tree_widget: &Object,
+    scene: &Scene,
+    selected: &mut Option<Object>,
+    tree_root: Option<&Object>,
+) {
+    let mut create_child_for = None;
+    let mut delete_object = None;
+    let mut create_root_object = false;
+    let mut pending_reparent = None;
+    let excluded_root_names = tree_widget
+        .get_component::<EguiWidget>()
+        .map(|widget| widget.excluded_root_names.clone())
+        .unwrap_or_default();
+    let tree_height = (ui.available_height() * 0.55).clamp(90.0, 420.0);
+    egui::ScrollArea::vertical()
+        .id_salt(tree_widget.identity())
+        .max_height(tree_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let heading = ui.heading("Scene");
+            if let Some(source) = heading.dnd_release_payload::<usize>() {
+                pending_reparent = Some((*source, None));
+            }
+            if let Some(root) = tree_root {
+                draw_tree_object(
+                    ui,
+                    root,
+                    0,
+                    selected,
+                    &mut create_child_for,
+                    &mut delete_object,
+                    &mut pending_reparent,
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    create_root_object = ui
+                        .small_button("+")
+                        .on_hover_text("Create empty root object")
+                        .clicked();
+                });
+                ui.separator();
+                for root in scene.objects().filter(|root| {
+                    !excluded_root_names
+                        .iter()
+                        .any(|excluded_name| root.name() == *excluded_name)
+                }) {
+                    draw_tree_object(
+                        ui,
+                        &root,
+                        1,
+                        selected,
+                        &mut create_child_for,
+                        &mut delete_object,
+                        &mut pending_reparent,
+                    );
+                }
+            }
+        });
+    if let Some(mut widget) = tree_widget.get_component_mut::<EguiWidget>() {
+        widget.pending_create_root = create_root_object;
+        widget.pending_reparent = pending_reparent;
+        if let EguiWidgetKind::SceneTree {
+            create_child_for: widget_create_child_for,
+            delete_object: widget_delete_object,
+        } = widget.kind_mut()
+        {
+            *widget_create_child_for = create_child_for;
+            *widget_delete_object = delete_object;
+        }
+    }
+}
+
+fn draw_tree_object(
+    ui: &mut Ui,
+    object: &Object,
+    depth: usize,
+    selected: &mut Option<Object>,
+    create_child_for: &mut Option<usize>,
+    delete_object: &mut Option<usize>,
+    pending_reparent: &mut Option<(usize, Option<usize>)>,
+) {
+    let (selection, add_child, delete) = ui
+        .horizontal(|ui| {
+            ui.add_space(depth as f32 * 14.0);
+            let selection = ui
+                .add(
+                    egui::Button::selectable(
+                        selected
+                            .as_ref()
+                            .is_some_and(|item| object.is_same_object(item)),
+                        object.name(),
+                    )
+                    .sense(egui::Sense::click_and_drag()),
+                )
+                .on_hover_text("Drag to reparent");
+            selection.dnd_set_drag_payload(object.identity());
+            if let Some(source) = selection.dnd_release_payload::<usize>() {
+                *pending_reparent = Some((*source, Some(object.identity())));
+            }
+            let add_child = ui.small_button("+").on_hover_text("Create empty child");
+            let delete = ui
+                .small_button("-")
+                .on_hover_text("Delete object")
+                .clicked();
+            (selection, add_child.clicked(), delete)
+        })
+        .inner;
+    if selection.clicked() {
+        *selected = Some(object.clone_handle());
+    }
+    if add_child {
+        *create_child_for = Some(object.identity());
+    }
+    if delete {
+        *delete_object = Some(object.identity());
+    }
+
+    for child in object.children() {
+        draw_tree_object(
+            ui,
+            &child,
+            depth + 1,
+            selected,
+            create_child_for,
+            delete_object,
+            pending_reparent,
         );
     }
-    output
+}
+
+fn draw_component_picker(ui: &mut Ui, object: &Object) {
+    let Some(mut widget) = object.get_component_mut::<EguiWidget>() else {
+        return;
+    };
+    let EguiWidgetKind::ComponentPicker {
+        options,
+        search,
+        selected_component,
+    } = widget.kind_mut()
+    else {
+        return;
+    };
+
+    *selected_component = None;
+    ui.separator();
+    ui.heading("Add Component");
+    ui.add(
+        egui::TextEdit::singleline(search)
+            .hint_text("Search components")
+            .desired_width(f32::INFINITY),
+    );
+    let query = search.to_lowercase();
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for option in options
+                .iter()
+                .filter(|option| option.to_lowercase().contains(&query))
+            {
+                if ui.button(option).clicked() {
+                    *selected_component = Some(option.clone());
+                }
+            }
+        });
+}
+
+fn draw_inspector(
+    ui: &mut Ui,
+    inspector_object: &Object,
+    selected: Option<&Object>,
+    widget: &mut EguiWidget,
+) {
+    let Some(object) = selected else {
+        if widget.rename_edit_dirty
+            && let Some(identity) = widget.rename_edit_identity
+        {
+            widget.pending_rename = Some((identity, widget.rename_edit_value.clone()));
+            widget.rename_edit_dirty = false;
+        }
+        ui.weak("Select an object in the scene tree.");
+        return;
+    };
+
+    if widget.rename_edit_identity != Some(object.identity()) {
+        if widget.rename_edit_dirty
+            && let Some(identity) = widget.rename_edit_identity
+        {
+            widget.pending_rename = Some((identity, widget.rename_edit_value.clone()));
+        }
+        widget.rename_edit_identity = Some(object.identity());
+        widget.rename_edit_value = object.name();
+        widget.rename_edit_dirty = false;
+    }
+
+    ui.heading(object.name());
+    let response = ui
+        .horizontal(|ui| {
+            ui.label("Name");
+            ui.add(
+                egui::TextEdit::singleline(&mut widget.rename_edit_value)
+                    .id_salt(object.identity())
+                    .desired_width(f32::INFINITY),
+            )
+        })
+        .inner;
+    if response.changed() {
+        widget.rename_edit_dirty = true;
+    }
+    if widget.rename_edit_dirty
+        && (response.lost_focus() || ui.input(|input| input.key_pressed(egui::Key::Enter)))
+    {
+        widget.pending_rename = Some((object.identity(), widget.rename_edit_value.clone()));
+        widget.rename_edit_dirty = false;
+    }
+    if let Some(parent) = object.parent() {
+        ui.label(format!("Parent: {}", parent.name()));
+    } else {
+        ui.label("Scene root");
+    }
+    ui.label(format!("Children: {}", object.children().count()));
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Components");
+        if ui
+            .small_button("+")
+            .on_hover_text("Add component")
+            .clicked()
+        {
+            widget.component_menu_open = !widget.component_menu_open;
+        }
+    });
+    let component_statuses = object.component_statuses();
+    for (component_type, status) in &component_statuses {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    component_type
+                        .name()
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(component_type.name()),
+                );
+                if status.is_active() {
+                    ui.small("Active");
+                } else {
+                    ui.colored_label(egui::Color32::YELLOW, status.to_string());
+                }
+            });
+            if ui.small_button("Remove").clicked() {
+                widget.pending_remove_component = Some(component_type.name().to_owned());
+            }
+        });
+    }
+    if component_statuses.is_empty() {
+        ui.weak("No components.");
+    }
+
+    if component_properties::draw_components(
+        ui,
+        object,
+        object.is_same_object(inspector_object).then_some(widget),
+    ) {
+        widget.pending_asset_refresh = true;
+    }
+
+    if widget.component_menu_open {
+        ui.add(
+            egui::TextEdit::singleline(&mut widget.component_search)
+                .hint_text("Search components")
+                .desired_width(f32::INFINITY),
+        );
+        let query = widget.component_search.to_lowercase();
+        let options = widget
+            .component_options
+            .iter()
+            .filter(|option| option.to_lowercase().contains(&query))
+            .cloned()
+            .collect::<Vec<_>>();
+        egui::ScrollArea::vertical()
+            .max_height(170.0)
+            .show(ui, |ui| {
+                for option in options {
+                    if ui.button(&option).clicked() {
+                        widget.pending_selected_component = Some(option);
+                        widget.component_menu_open = false;
+                    }
+                }
+            });
+    }
+}
+
+fn normalize_asset_directory(directory: &str) -> PathBuf {
+    Path::new(directory)
+        .components()
+        .filter_map(|component| match component {
+            PathComponent::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+fn draw_file_explorer(ui: &mut Ui, object: &Object) {
+    let Some(mut widget) = object.get_component_mut::<EguiWidget>() else {
+        return;
+    };
+    let script_tools_handle = Rc::clone(&widget.script_tools);
+    let EguiWidgetKind::FileExplorer { current_directory } = widget.kind_mut() else {
+        return;
+    };
+
+    ui.separator();
+    ui.heading("Assets");
+    ui.weak("Select an object, then load an OBJ or instantiate an FSCN prefab.");
+
+    #[cfg(target_arch = "wasm32")]
+    ui.weak("Filesystem browsing is unavailable in the browser.");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut directory = normalize_asset_directory(current_directory);
+        let mut navigate_to = None;
+        let mut pending_mesh_asset = None;
+        let mut pending_prefab_asset = None;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!directory.as_os_str().is_empty(), egui::Button::new("Up"))
+                .clicked()
+            {
+                directory.pop();
+                navigate_to = Some(directory.clone());
+            }
+            ui.label(format!(
+                "res/{}",
+                directory.to_string_lossy().replace('\\', "/")
+            ));
+        });
+        script_tools::draw(ui, &script_tools_handle, &directory);
+
+        let filesystem_path = Path::new("res").join(&directory);
+        match std::fs::read_dir(&filesystem_path) {
+            Ok(entries) => {
+                let mut folders = Vec::new();
+                let mut meshes = Vec::new();
+                let mut prefabs = Vec::new();
+                let mut scripts = Vec::new();
+                egui::ScrollArea::vertical()
+                    .id_salt(("file_explorer", object.identity()))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for entry in entries {
+                            let entry = match entry {
+                                Ok(entry) => entry,
+                                Err(error) => {
+                                    ui.colored_label(
+                                        egui::Color32::LIGHT_RED,
+                                        format!("Could not read asset entry: {error}"),
+                                    );
+                                    continue;
+                                }
+                            };
+                            let file_type = match entry.file_type() {
+                                Ok(file_type) => file_type,
+                                Err(error) => {
+                                    ui.colored_label(
+                                        egui::Color32::LIGHT_RED,
+                                        format!("Could not inspect asset: {error}"),
+                                    );
+                                    continue;
+                                }
+                            };
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let relative_path = directory.join(&name);
+                            if file_type.is_dir() {
+                                folders.push((name, relative_path));
+                            } else if file_type.is_file()
+                                && entry.path().extension().is_some_and(|extension| {
+                                    extension.to_string_lossy().eq_ignore_ascii_case("obj")
+                                })
+                            {
+                                meshes.push((name, relative_path));
+                            } else if file_type.is_file()
+                                && entry.path().extension().is_some_and(|extension| {
+                                    extension.to_string_lossy().eq_ignore_ascii_case("fscn")
+                                })
+                            {
+                                prefabs.push((name, relative_path));
+                            } else if file_type.is_file()
+                                && entry.path().extension().is_some_and(|extension| {
+                                    extension.to_string_lossy().eq_ignore_ascii_case("rs")
+                                })
+                            {
+                                scripts.push((name, relative_path));
+                            }
+                        }
+
+                        folders.sort_by(|left, right| left.0.cmp(&right.0));
+                        meshes.sort_by(|left, right| left.0.cmp(&right.0));
+                        prefabs.sort_by(|left, right| left.0.cmp(&right.0));
+                        scripts.sort_by(|left, right| left.0.cmp(&right.0));
+                        for (name, relative_path) in folders {
+                            if ui.button(format!("[DIR] {name}")).clicked() {
+                                navigate_to = Some(relative_path);
+                            }
+                        }
+                        for (name, relative_path) in meshes {
+                            ui.horizontal(|ui| {
+                                ui.label(name);
+                                if ui.small_button("Load").clicked() {
+                                    pending_mesh_asset =
+                                        Some(relative_path.to_string_lossy().replace('\\', "/"));
+                                }
+                            });
+                        }
+                        for (name, relative_path) in prefabs {
+                            ui.horizontal(|ui| {
+                                ui.label(name);
+                                if ui.small_button("Instantiate").clicked() {
+                                    pending_prefab_asset = Some(
+                                        Path::new("res")
+                                            .join(relative_path)
+                                            .to_string_lossy()
+                                            .replace('\\', "/"),
+                                    );
+                                }
+                            });
+                        }
+                        for (name, relative_path) in scripts {
+                            ui.horizontal(|ui| {
+                                ui.label(name);
+                                if ui.small_button("Open").clicked() {
+                                    script_tools::open_script(
+                                        &script_tools_handle,
+                                        &Path::new("res").join(relative_path),
+                                    );
+                                }
+                            });
+                        }
+                    });
+            }
+            Err(error) => {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    format!(
+                        "Could not read asset directory '{}': {error}",
+                        filesystem_path.display()
+                    ),
+                );
+            }
+        }
+
+        if let Some(path) = navigate_to {
+            *current_directory = path.to_string_lossy().replace('\\', "/");
+        }
+        widget.pending_mesh_asset = pending_mesh_asset;
+        widget.pending_prefab_asset = pending_prefab_asset;
+    }
+}
+
+fn draw_console(
+    ui: &mut Ui,
+    object: &Object,
+    lines: &[String],
+    performance: ConsolePerformance,
+) -> egui::Rect {
+    ui.horizontal(|ui| {
+        ui.heading("Console");
+        let row_height = ui.spacing().interact_size.y;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.strong(format!(
+                    "{:.1} FPS (min {:.1}, max {:.1}, avg {:.1}) | {:.2} ms (min {:.2}, max {:.2}, avg {:.2})",
+                    performance.fps,
+                    performance.min_fps,
+                    performance.max_fps,
+                    performance.average_fps,
+                    performance.frame_time_ms,
+                    performance.min_frame_time_ms,
+                    performance.max_frame_time_ms,
+                    performance.average_frame_time_ms,
+                ));
+            },
+        );
+    });
+    let status_height = ui.spacing().interact_size.y;
+    let max_log_height = (ui.available_height() - status_height)
+        .min(200.0)
+        .max(ui.spacing().interact_size.y);
+    let (log_rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), max_log_height),
+        egui::Sense::hover(),
+    );
+    let mut log_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(log_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt(object.identity())
+        .max_height(log_rect.height())
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(&mut log_ui, |ui| {
+            if lines.is_empty() {
+                ui.weak("No output.");
+            }
+            for line in lines {
+                ui.monospace(line);
+            }
+        })
+        .inner_rect;
+    log_rect
+}
+
+fn valid_nonnegative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn node_rect(scene: &Scene, name: &str) -> UiRectF {
-        collect_ui_nodes(
-            scene,
-            UiRectF {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            },
-        )
-        .into_iter()
-        .find(|node| node.object.name() == name)
-        .expect("UI node should exist")
-        .rect
-    }
+    use crate::core::scene::Scene;
 
     #[test]
-    fn list_layout_stacks_children_and_applies_padding_and_spacing() {
-        let mut scene = Scene::new();
-        let mut panel = scene.create_object("Panel");
-        panel.add_component(UiLayout::new(
-            UiSize::default(),
-            UiSize::from_offset(100.0, 100.0),
-        ));
-        panel.add_component(UiPadding::new(4.0, 0.0, 0.0, 6.0));
-        let mut list = UiListLayout::new(UiListDirection::Vertical);
-        list.set_spacing(UiDimension::new(0.0, 5.0));
-        panel.add_component(list);
-        let first = panel.create_child("First");
-        first.add_component(UiLayout::new(
-            UiSize::default(),
-            UiSize::from_offset(40.0, 20.0),
-        ));
-        let second = panel.create_child("Second");
-        second.add_component(UiLayout::new(
-            UiSize::default(),
-            UiSize::from_offset(40.0, 20.0),
-        ));
-
+    fn file_explorer_directory_cannot_escape_the_asset_root() {
         assert_eq!(
-            node_rect(&scene, "First"),
-            UiRectF {
-                x: 6.0,
-                y: 4.0,
-                width: 40.0,
-                height: 20.0,
-            }
+            normalize_asset_directory("../../meshes/../character"),
+            PathBuf::from("meshes/character")
         );
-        assert_eq!(node_rect(&scene, "Second").y, 29.0);
     }
 
     #[test]
-    fn grid_layout_places_items_in_cells() {
+    fn file_explorer_exposes_external_script_actions() {
         let mut scene = Scene::new();
-        let mut panel = scene.create_object("Grid");
-        panel.add_component(UiLayout::new(
-            UiSize::default(),
-            UiSize::from_offset(270.0, 100.0),
+        let explorer = scene.create_object("File Explorer");
+        let mut widget = EguiWidget::file_explorer();
+        if let EguiWidgetKind::FileExplorer { current_directory } = widget.kind_mut() {
+            *current_directory = "scripts".to_owned();
+        }
+        explorer.add_component(widget);
+
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            draw_file_explorer(ui, &explorer);
+        });
+        let text = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(text.contains("New Rust Script"));
+        assert!(text.contains("Compile Scripts"));
+        assert!(text.contains("move_right.rs"));
+        assert!(text.contains("Open"));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn console_retains_live_fps_and_ignores_invalid_samples() {
+        let mut console = EguiWidget::console();
+        console.set_console_fps(59.5);
+        console.set_console_fps(f32::NAN);
+        console.set_console_performance(ConsolePerformance {
+            fps: 60.0,
+            frame_time_ms: 16.7,
+            min_frame_time_ms: 15.0,
+            max_frame_time_ms: 20.0,
+            average_frame_time_ms: 16.8,
+            ..ConsolePerformance::default()
+        });
+        assert!(matches!(
+            console.kind(),
+            EguiWidgetKind::Console { fps, frame_time_ms, .. }
+                if (*fps - 60.0).abs() < f32::EPSILON
+                    && (*frame_time_ms - 16.7).abs() < f32::EPSILON
         ));
-        let mut grid = UiGridLayout::new(UiSize::from_offset(128.0, 24.0));
-        grid.set_cell_padding(Vector2::new(8.0, 6.0));
-        panel.add_component(grid);
-        for name in ["A", "B", "C"] {
-            let child = panel.create_child(name);
-            child.add_component(UiLayout::new(
-                UiSize::default(),
-                UiSize::from_offset(128.0, 24.0),
-            ));
+    }
+
+    #[test]
+    fn console_header_shows_fps_to_the_right_without_log_output() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Console");
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            draw_console(
+                ui,
+                &object,
+                &[],
+                ConsolePerformance {
+                    fps: 59.5,
+                    min_fps: 30.0,
+                    max_fps: 75.0,
+                    average_fps: 60.0,
+                    frame_time_ms: 16.7,
+                    min_frame_time_ms: 15.0,
+                    max_frame_time_ms: 20.0,
+                    average_frame_time_ms: 16.8,
+                },
+            );
+        });
+        let text_positions = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos.x)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        let title_x = text_positions
+            .iter()
+            .find(|(text, _)| text == "Console")
+            .map(|(_, x)| x)
+            .expect("console title is visible");
+        let fps_x = text_positions
+            .iter()
+            .find(|(text, _)| text.starts_with("59.5 FPS"))
+            .map(|(_, x)| x)
+            .expect("FPS label is visible without log lines");
+        assert!(
+            text_positions
+                .iter()
+                .any(|(text, _)| text.contains("16.70 ms (min 15.00, max 20.00, avg 16.80)"))
+        );
+        assert!(fps_x > title_x);
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn console_log_area_stays_bounded_when_output_grows() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Console");
+        let lines = (0..1000)
+            .map(|index| format!("Log line {index}"))
+            .collect::<Vec<_>>();
+        let context = egui::Context::default();
+        let mut empty_log_rect = egui::Rect::NOTHING;
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            empty_log_rect = draw_console(ui, &object, &[], ConsolePerformance::default());
+        });
+        output.textures_delta.clear();
+
+        let mut log_rect = egui::Rect::NOTHING;
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            log_rect = draw_console(ui, &object, &lines, ConsolePerformance::default());
+        });
+
+        assert!(log_rect.height() <= 200.0);
+        assert!((log_rect.height() - empty_log_rect.height()).abs() < 0.1);
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn console_dock_panel_keeps_its_resized_height_when_logs_grow() {
+        let context = egui::Context::default();
+        let mut scene = Scene::new();
+        let object = scene.create_object("Console");
+        let lines = (0..1000)
+            .map(|index| format!("Log line {index}"))
+            .collect::<Vec<_>>();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let panel_frame = |time, events, log_lines: &[String]| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen_rect);
+            input.time = Some(time);
+            input.events = events;
+            let mut panel_rect = egui::Rect::NOTHING;
+            let mut output = context.run_ui(input, |ui| {
+                let response = egui::Panel::bottom(egui::IdSalt::new("console-resize-test"))
+                    .default_size(180.0)
+                    .min_size(96.0)
+                    .max_size(320.0)
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        draw_console(ui, &object, log_lines, ConsolePerformance::default());
+                    });
+                panel_rect = response.response.rect;
+            });
+            output.textures_delta.clear();
+            panel_rect
+        };
+
+        let initial_rect = panel_frame(0.0, Vec::new(), &[]);
+        let resize_start = egui::pos2(400.0, initial_rect.min.y + 1.0);
+        let _ = panel_frame(
+            0.1,
+            vec![
+                egui::Event::PointerMoved(resize_start),
+                egui::Event::PointerButton {
+                    pos: resize_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &[],
+        );
+        let resize_end = egui::pos2(resize_start.x, resize_start.y - 60.0);
+        let resized_rect = panel_frame(0.2, vec![egui::Event::PointerMoved(resize_end)], &[]);
+        let persisted_rect = panel_frame(
+            0.3,
+            vec![egui::Event::PointerButton {
+                pos: resize_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &lines,
+        );
+
+        assert!(resized_rect.height() >= initial_rect.height() + 40.0);
+        assert!((persisted_rect.height() - resized_rect.height()).abs() < 0.1);
+    }
+
+    #[test]
+    fn scene_tree_objects_are_draggable_without_a_move_button() {
+        let mut scene = Scene::new();
+        scene.create_object("Draggable Object");
+        let tree = scene.create_object("Tree");
+        tree.add_component(EguiWidget::scene_tree_excluding_roots(vec![
+            "Tree".to_owned(),
+        ]));
+
+        let context = egui::Context::default();
+        let mut selected = None;
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            draw_scene_tree(ui, &tree, &scene, &mut selected, None);
+        });
+        let text = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert!(text.iter().any(|label| label == "Draggable Object"));
+        assert!(!text.iter().any(|label| label == "Move"));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn clicking_a_scene_tree_name_selects_its_object() {
+        let mut scene = Scene::new();
+        let target = scene.create_object("Selectable Object");
+        let tree = scene.create_object("Tree");
+        tree.add_component(EguiWidget::scene_tree_excluding_roots(vec![
+            "Tree".to_owned(),
+        ]));
+
+        let context = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0));
+        let mut selected = None;
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| draw_scene_tree(ui, &tree, &scene, &mut selected, None),
+        );
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Selectable Object" => {
+                    Some(text.pos)
+                }
+                _ => None,
+            })
+            .expect("scene tree object name is rendered");
+        output.textures_delta.clear();
+
+        let click_position = text + egui::vec2(4.0, 6.0);
+        for pressed in [true, false] {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events: vec![
+                        egui::Event::PointerMoved(click_position),
+                        egui::Event::PointerButton {
+                            pos: click_position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| draw_scene_tree(ui, &tree, &scene, &mut selected, None),
+            );
+            output.textures_delta.clear();
         }
 
-        assert_eq!(node_rect(&scene, "A").x, 0.0);
-        assert_eq!(node_rect(&scene, "B").x, 136.0);
-        assert_eq!(node_rect(&scene, "C").y, 30.0);
+        assert!(
+            selected
+                .as_ref()
+                .is_some_and(|selected| selected.is_same_object(&target))
+        );
     }
 
     #[test]
-    fn scroll_frames_shift_content_and_clip_children() {
+    fn dragging_a_scene_tree_name_still_requests_reparenting() {
         let mut scene = Scene::new();
-        let mut viewport = scene.create_object("Scroll");
-        viewport.add_component(UiLayout::new(
-            UiSize::from_offset(20.0, 30.0),
-            UiSize::from_offset(100.0, 50.0),
-        ));
-        let mut scroll = UiScrollFrame::new(UiSize::from_offset(100.0, 150.0));
-        scroll.set_scroll_offset(Vector2::new(0.0, 25.0));
-        viewport.add_component(scroll);
-        let child = viewport.create_child("Content");
-        child.add_component(UiLayout::new(
-            UiSize::default(),
-            UiSize::from_offset(100.0, 150.0),
-        ));
+        let source = scene.create_object("Drag Source");
+        let target = scene.create_object("Drop Target");
+        let tree = scene.create_object("Tree");
+        tree.add_component(EguiWidget::scene_tree_excluding_roots(vec![
+            "Tree".to_owned(),
+        ]));
 
-        let nodes = collect_ui_nodes(
-            &scene,
-            UiRectF {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
+        let context = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0));
+        let mut selected = None;
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
             },
+            |ui| draw_scene_tree(ui, &tree, &scene, &mut selected, None),
         );
-        let content = nodes
+        let positions = output
+            .shapes
             .iter()
-            .find(|node| node.object.name() == "Content")
-            .unwrap();
-        assert_eq!(content.rect.y, 5.0);
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if ["Drag Source", "Drop Target"].contains(&text.galley.text()) =>
+                {
+                    Some((text.galley.text().to_owned(), text.pos))
+                }
+                _ => None,
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        output.textures_delta.clear();
+
+        let source_position = positions["Drag Source"] + egui::vec2(4.0, 6.0);
+        let target_position = positions["Drop Target"] + egui::vec2(4.0, 6.0);
+        let mut draw = |events: Vec<egui::Event>| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| draw_scene_tree(ui, &tree, &scene, &mut selected, None),
+            );
+            output.textures_delta.clear();
+        };
+
+        draw(vec![
+            egui::Event::PointerMoved(source_position),
+            egui::Event::PointerButton {
+                pos: source_position,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        draw(vec![egui::Event::PointerMoved(target_position)]);
+        draw(vec![
+            egui::Event::PointerMoved(target_position),
+            egui::Event::PointerButton {
+                pos: target_position,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+
         assert_eq!(
-            content.clip_rect,
-            UiRectF {
-                x: 20.0,
-                y: 30.0,
-                width: 100.0,
-                height: 50.0,
-            }
+            tree.get_component_mut::<EguiWidget>()
+                .unwrap()
+                .take_reparent_request(),
+            Some((source.identity(), Some(target.identity())))
         );
     }
 }

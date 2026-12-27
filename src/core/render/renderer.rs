@@ -21,17 +21,13 @@ use crate::core::{
         material::{BlendMode, CullMode, Material as MaterialSettings},
         mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
         sprite2d::Sprite2D,
-        ui::{UiButton, UiFrame, UiImage, UiRectF, UiText, UiViewport, collect_ui_nodes},
-        viewport::Viewport,
+        viewport::{Viewport, ViewportScene},
         world_environment::{ToneMapping, WorldEnvironment},
     },
     physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
     scene::{Object, Scene},
     transform::{ChunkPosition3D, Transform2D, Transform3D},
 };
-
-#[cfg(test)]
-use crate::core::components::ui::{UiDimension, UiLayout, UiRect, resolve_layout_rect};
 
 use super::{
     anti_aliasing::AntiAliasing,
@@ -86,7 +82,6 @@ impl Vertex for UiVertex {
 struct UiDrawCall {
     vertices: Range<u32>,
     bind_group: wgpu::BindGroup,
-    clip_rect: Option<UiRectF>,
 }
 
 struct PendingUiDraw {
@@ -94,149 +89,14 @@ struct PendingUiDraw {
     texture: Rc<Texture>,
     z_index: i32,
     order: usize,
-    clip_rect: Option<UiRectF>,
 }
-
-const UI_FONT_SIZE: f32 = 24.0;
-const UI_FONT_CELL_SIZE: u32 = 40;
-const UI_FONT_ATLAS_WIDTH: u32 = 640;
-const UI_FONT_ATLAS_HEIGHT: u32 = 320;
 
 #[derive(Clone, Copy)]
-struct UiGlyph {
-    width: usize,
-    height: usize,
-    xmin: i32,
-    ymin: i32,
-    advance_width: f32,
-    uv: [f32; 4],
-}
-
-struct UiFontMetrics {
-    glyphs: HashMap<char, UiGlyph>,
-    ascent: f32,
-    line_height: f32,
-}
-
-struct UiFontData {
-    image: image::RgbaImage,
-    metrics: UiFontMetrics,
-}
-
-struct UiFontAtlas {
-    texture: Rc<Texture>,
-    metrics: UiFontMetrics,
-}
-
-impl UiFontAtlas {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
-        Self::from_bytes(
-            device,
-            queue,
-            include_bytes!("../../../res/fonts/InterVariable.ttf"),
-            "Built-in Inter",
-        )
-    }
-
-    fn from_bytes(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        bytes: &[u8],
-        label: &str,
-    ) -> Result<Self> {
-        let font_data = rasterize_ui_font(bytes, label)?;
-        let image = image::DynamicImage::ImageRgba8(font_data.image);
-        let texture = Texture::from_image_with_filter(
-            device,
-            queue,
-            &image,
-            Some(label),
-            false,
-            wgpu::FilterMode::Linear,
-        )?;
-        Ok(Self {
-            texture: Rc::new(texture),
-            metrics: font_data.metrics,
-        })
-    }
-}
-
-fn rasterize_ui_font(bytes: &[u8], label: &str) -> Result<UiFontData> {
-    let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-        .map_err(|error| anyhow!("Failed to load UI font '{label}': {error}"))?;
-    let line_metrics = font
-        .horizontal_line_metrics(UI_FONT_SIZE)
-        .ok_or_else(|| anyhow!("UI font '{label}' has no horizontal line metrics"))?;
-    let mut image = image::RgbaImage::from_pixel(
-        UI_FONT_ATLAS_WIDTH,
-        UI_FONT_ATLAS_HEIGHT,
-        image::Rgba([255, 255, 255, 0]),
-    );
-    let mut glyphs = HashMap::new();
-
-    for (index, character) in (32_u8..127).map(char::from).enumerate() {
-        let column = index as u32 % (UI_FONT_ATLAS_WIDTH / UI_FONT_CELL_SIZE);
-        let row = index as u32 / (UI_FONT_ATLAS_WIDTH / UI_FONT_CELL_SIZE);
-        let x = column * UI_FONT_CELL_SIZE + 2;
-        let y = row * UI_FONT_CELL_SIZE + 2;
-        let (metrics, bitmap) = font.rasterize(character, UI_FONT_SIZE);
-        if metrics.width as u32 + 4 > UI_FONT_CELL_SIZE
-            || metrics.height as u32 + 4 > UI_FONT_CELL_SIZE
-        {
-            bail!("Glyph '{character}' in UI font '{label}' exceeds its font-atlas cell");
-        }
-
-        for bitmap_y in 0..metrics.height {
-            for bitmap_x in 0..metrics.width {
-                let coverage = bitmap[bitmap_y * metrics.width + bitmap_x];
-                image.put_pixel(
-                    x + bitmap_x as u32,
-                    y + bitmap_y as u32,
-                    image::Rgba([255, 255, 255, coverage]),
-                );
-            }
-        }
-
-        // Include 1px of the 2px transparent border so bilinear filtering
-        // completes its edge ramp inside the quad instead of clipping at the edge
-        let pad = 1.0_f32;
-        let (u_min, u_max) = if metrics.width == 0 {
-            (0.0, 0.0)
-        } else {
-            (
-                (x as f32 - pad) / UI_FONT_ATLAS_WIDTH as f32,
-                (x as f32 + metrics.width as f32 + pad) / UI_FONT_ATLAS_WIDTH as f32,
-            )
-        };
-        let (v_min, v_max) = if metrics.height == 0 {
-            (0.0, 0.0)
-        } else {
-            (
-                (y as f32 - pad) / UI_FONT_ATLAS_HEIGHT as f32,
-                (y as f32 + metrics.height as f32 + pad) / UI_FONT_ATLAS_HEIGHT as f32,
-            )
-        };
-        glyphs.insert(
-            character,
-            UiGlyph {
-                width: metrics.width,
-                height: metrics.height,
-                xmin: metrics.xmin,
-                ymin: metrics.ymin,
-                advance_width: metrics.advance_width,
-                uv: [u_min, v_min, u_max, v_max],
-            },
-        );
-    }
-
-    Ok(UiFontData {
-        image,
-        metrics: UiFontMetrics {
-            glyphs,
-            ascent: line_metrics.ascent,
-            line_height: line_metrics.new_line_size,
-        },
-    })
+struct UiRectF {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
 }
 
 impl Vertex for InstanceRaw {
@@ -388,6 +248,7 @@ impl ChunkAwareTransform {
 struct ViewportFrame {
     root: Object,
     display_object_id: usize,
+    scene_wide: bool,
     parent_transform: ChunkAwareTransform,
     parent_transform_2d: ChunkAwareTransform,
     camera: CameraFrame,
@@ -410,6 +271,7 @@ struct ViewportRenderTargets {
 
 struct ViewportImage {
     texture: Rc<Texture>,
+    uv_min: [f32; 2],
     uv_max: [f32; 2],
 }
 
@@ -648,11 +510,10 @@ pub struct Renderer {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     ui_texture_bind_group_layout: wgpu::BindGroupLayout,
     ui_pipeline: wgpu::RenderPipeline,
+    egui_renderer: egui_wgpu::Renderer,
     ui_white_texture: Rc<Texture>,
     default_material_texture: Rc<Texture>,
     default_material_normal_texture: Rc<Texture>,
-    default_ui_font_atlas: UiFontAtlas,
-    ui_font_atlases: RefCell<HashMap<String, UiFontAtlas>>,
     material_assets: RefCell<HashMap<String, Rc<GpuMaterial>>>,
     material_textures: RefCell<HashMap<(String, bool), Rc<Texture>>>,
     ui_vertex_buffer: wgpu::Buffer,
@@ -709,7 +570,6 @@ impl Renderer {
                 },
                 memory_hints: Default::default(),
                 trace: wgpu::Trace::Off,
-                default_queue: wgpu::QueueDescriptor::default(),
             })
             .await?;
 
@@ -717,7 +577,7 @@ impl Renderer {
         let format = surface_caps
             .formats
             .iter()
-            .find(|format| format.has_srgb_suffix())
+            .find(|format| format.is_srgb())
             .or_else(|| surface_caps.formats.first())
             .copied()
             .ok_or_else(|| anyhow!("The surface exposes no supported formats"))?;
@@ -749,6 +609,8 @@ impl Renderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
 
         let texture_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -853,8 +715,6 @@ impl Renderer {
             true,
             "Default Material Normal",
         )?;
-        let default_ui_font_atlas = UiFontAtlas::new(&device, &queue)?;
-
         let camera_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 entries: &[uniform_layout_entry(
@@ -1093,11 +953,10 @@ impl Renderer {
             texture_bind_group_layout,
             ui_texture_bind_group_layout,
             ui_pipeline,
+            egui_renderer,
             ui_white_texture,
             default_material_texture,
             default_material_normal_texture,
-            default_ui_font_atlas,
-            ui_font_atlases: RefCell::new(HashMap::new()),
             material_assets: RefCell::new(HashMap::new()),
             material_textures: RefCell::new(HashMap::new()),
             ui_vertex_buffer,
@@ -1135,6 +994,9 @@ impl Renderer {
 
     pub fn set_wireframe_enabled(&mut self, enabled: bool) {
         self.wireframe_enabled = enabled;
+        if enabled {
+            self.wireframe_overlay_enabled = false;
+        }
     }
 
     pub fn wireframe_overlay_enabled(&self) -> bool {
@@ -1143,6 +1005,9 @@ impl Renderer {
 
     pub fn set_wireframe_overlay_enabled(&mut self, enabled: bool) {
         self.wireframe_overlay_enabled = enabled;
+        if enabled {
+            self.wireframe_enabled = false;
+        }
     }
 
     pub fn collider_view_enabled(&self) -> bool {
@@ -1268,19 +1133,6 @@ impl Renderer {
             .borrow_mut()
             .insert(key, Rc::clone(&texture));
         Ok(texture)
-    }
-
-    pub async fn load_font_asset(&self, file_name: &str) -> Result<()> {
-        if self.ui_font_atlases.borrow().contains_key(file_name) {
-            return Ok(());
-        }
-
-        let bytes = resources::load_binary(file_name).await?;
-        let atlas = UiFontAtlas::from_bytes(&self.device, &self.queue, &bytes, file_name)?;
-        self.ui_font_atlases
-            .borrow_mut()
-            .insert(file_name.to_owned(), atlas);
-        Ok(())
     }
 
     fn primitive_model(&mut self, shape: PrimitiveShape) -> Result<Rc<Model>> {
@@ -1539,6 +1391,60 @@ impl Renderer {
     }
 
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
+        self.render_with_egui(
+            scene,
+            &egui::Context::default(),
+            egui::FullOutput::default(),
+        )
+    }
+
+    pub fn render_with_egui(
+        &mut self,
+        scene: &Scene,
+        context: &egui::Context,
+        output: egui::FullOutput,
+    ) -> Result<()> {
+        self.render_with_egui_and_viewport(scene, context, output, None)
+    }
+
+    pub(crate) fn render_with_egui_and_viewport(
+        &mut self,
+        scene: &Scene,
+        context: &egui::Context,
+        output: egui::FullOutput,
+        viewport_rect: Option<egui::Rect>,
+    ) -> Result<()> {
+        let egui::FullOutput {
+            shapes,
+            pixels_per_point,
+            textures_delta,
+            ..
+        } = output;
+        let mut textures_delta = textures_delta;
+        for (id, deltas) in &textures_delta.set {
+            for delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let texture_ids_to_free = textures_delta.free.iter().copied().collect::<Vec<_>>();
+        textures_delta.clear();
+
+        let paint_jobs = context.tessellate(shapes, pixels_per_point);
+        let result = self.render_frame(scene, &paint_jobs, pixels_per_point, viewport_rect);
+        for id in texture_ids_to_free {
+            self.egui_renderer.free_texture(&id);
+        }
+        result
+    }
+
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        paint_jobs: &[egui::ClippedPrimitive],
+        pixels_per_point: f32,
+        viewport_rect: Option<egui::Rect>,
+    ) -> Result<()> {
         if !self.is_surface_configured {
             return Ok(());
         }
@@ -1559,14 +1465,20 @@ impl Renderer {
             self.fps_window_start = now;
         }
 
-        let mut viewports = find_viewports(scene, self.config.width, self.config.height)?;
+        let viewport_bounds = match viewport_rect {
+            Some(rect) => egui_rect_to_viewport_pixels(
+                rect,
+                pixels_per_point,
+                self.config.width,
+                self.config.height,
+            )
+            .unwrap_or([0, 0, 0, 0]),
+            None => viewport_pixels(self.config.width, self.config.height).unwrap_or([0, 0, 0, 0]),
+        };
+        let mut viewports = find_viewports_in_rect(scene, viewport_bounds)?;
         if self.anti_aliasing == AntiAliasing::Taa && viewports.len() > 1 {
             bail!("TAA currently supports only one active camera viewport");
         }
-        if self.anti_aliasing == AntiAliasing::Taa && viewports.is_empty() {
-            bail!("TAA requires a viewport with an active camera");
-        }
-
         let unjittered_view_projection = viewports
             .first()
             .map_or_else(Matrix4::identity, |viewport| {
@@ -1574,16 +1486,18 @@ impl Renderer {
             });
         let mut current_view_projection = unjittered_view_projection;
         let mut current_jitter_uv = [0.0; 2];
-        if self.anti_aliasing == AntiAliasing::Taa {
+        if self.anti_aliasing == AntiAliasing::Taa
+            && let Some(viewport) = viewports.first_mut()
+        {
             let sample_index = self.taa_frame_index + 1;
-            let [_, _, viewport_width, viewport_height] = viewports[0].camera.viewport_pixels;
+            let [_, _, viewport_width, viewport_height] = viewport.camera.viewport_pixels;
             let jitter_x = (halton(sample_index, 2) - 0.5) * 2.0 / viewport_width as f32;
             let jitter_y = -(halton(sample_index, 3) - 0.5) * 2.0 / viewport_height as f32;
             current_jitter_uv = [jitter_x * 0.5, -jitter_y * 0.5];
             current_view_projection =
                 Matrix4::from_translation(Vector3::new(jitter_x, jitter_y, 0.0))
                     * unjittered_view_projection;
-            viewports[0].camera.view_projection = current_view_projection;
+            viewport.camera.view_projection = current_view_projection;
         }
 
         self.viewport_targets.truncate(viewports.len());
@@ -1658,18 +1572,26 @@ impl Renderer {
                 }
             }
             let target = &self.viewport_targets[index];
-            let uv_max = if self.anti_aliasing == AntiAliasing::Taa {
-                [
-                    width as f32 / target_width.max(1) as f32,
-                    height as f32 / target_height.max(1) as f32,
-                ]
+            let [x, y, width, height] = viewport.camera.viewport_pixels;
+            let (uv_min, uv_max) = if self.anti_aliasing == AntiAliasing::Taa {
+                (
+                    [
+                        x as f32 / target_width.max(1) as f32,
+                        y as f32 / target_height.max(1) as f32,
+                    ],
+                    [
+                        (x + width) as f32 / target_width.max(1) as f32,
+                        (y + height) as f32 / target_height.max(1) as f32,
+                    ],
+                )
             } else {
-                [1.0, 1.0]
+                ([0.0, 0.0], [1.0, 1.0])
             };
             viewport_images.insert(
                 viewport.display_object_id,
                 ViewportImage {
                     texture: Rc::clone(&target.output),
+                    uv_min,
                     uv_max,
                 },
             );
@@ -1699,38 +1621,43 @@ impl Renderer {
                     }
                 },
             );
-            viewport.light_uniform = collect_lights(
-                &viewport.root,
-                viewport.parent_transform,
-                viewport.camera.position,
-            )?;
+            let roots = viewport_scene_roots(scene, viewport);
+            let skip_nested_viewports = !viewport.scene_wide;
+            viewport.light_uniform =
+                collect_lights_for_roots(&roots, viewport.camera.position, skip_nested_viewports)?;
             let start = draw_items.len();
             let frustum = Frustum::from_view_projection(viewport.camera.view_projection);
-            collect_draw_items(
-                &viewport.root,
-                viewport.parent_transform,
-                viewport.camera.position,
-                chunk_render_distance,
-                Some(&frustum),
-                &mut resolve_primitive,
-                &mut draw_items,
-            )?;
+            for (root, parent_transform, _) in &roots {
+                collect_draw_items_with_scope(
+                    root,
+                    *parent_transform,
+                    viewport.camera.position,
+                    chunk_render_distance,
+                    Some(&frustum),
+                    skip_nested_viewports,
+                    &mut resolve_primitive,
+                    &mut draw_items,
+                )?;
+            }
             viewport.draw_items = start..draw_items.len();
 
             if collider_view_enabled {
                 let collider_start = draw_items.len();
-                collect_collider_draw_items(
-                    &viewport.root,
-                    viewport.parent_transform,
-                    viewport.parent_transform_2d,
-                    viewport.camera.position,
-                    chunk_render_distance,
-                    true,
-                    viewport.camera.mode,
-                    Some(&frustum),
-                    &mut resolve_primitive,
-                    &mut draw_items,
-                )?;
+                for (root, parent_transform, parent_transform_2d) in &roots {
+                    collect_collider_draw_items_with_scope(
+                        root,
+                        *parent_transform,
+                        *parent_transform_2d,
+                        viewport.camera.position,
+                        chunk_render_distance,
+                        true,
+                        viewport.camera.mode,
+                        Some(&frustum),
+                        skip_nested_viewports,
+                        &mut resolve_primitive,
+                        &mut draw_items,
+                    )?;
+                }
                 viewport.collider_draw_items = collider_start..draw_items.len();
             }
         }
@@ -1741,33 +1668,25 @@ impl Renderer {
             let start = pending_2d_draws.len();
             pending_2d_draws.extend(collect_sprite_draws(
                 viewport,
+                scene,
                 &self.ui_white_texture,
                 chunk_render_distance,
             )?);
             viewport.sprite_draws = start..pending_2d_draws.len();
         }
         let ui_overlay_start = pending_2d_draws.len();
-        {
-            let custom_font_atlases = self.ui_font_atlases.borrow();
-            pending_2d_draws.extend(collect_ui_draws(
-                scene,
-                self.config.width,
-                self.config.height,
-                &self.ui_white_texture,
-                &self.default_ui_font_atlas,
-                &custom_font_atlases,
-                &viewport_images,
-            )?);
-        }
+        pending_2d_draws.extend(collect_viewport_composite_draws(
+            &viewports,
+            &viewport_images,
+            self.config.width,
+            self.config.height,
+        )?);
         let (ui_vertices, ui_draw_calls) = build_ui_draw_calls(
             &self.device,
             &self.ui_texture_bind_group_layout,
             pending_2d_draws,
         );
         let ui_overlay_draws = ui_overlay_start..ui_draw_calls.len();
-        if viewports.is_empty() && ui_draw_calls.is_empty() {
-            bail!("Scene has no viewport with an active camera or visible UI");
-        }
         self.ensure_ui_vertex_capacity(ui_vertices.len());
         if !ui_vertices.is_empty() {
             self.queue.write_buffer(
@@ -1864,15 +1783,17 @@ impl Renderer {
             })
             .collect::<Vec<_>>();
 
-        if self.anti_aliasing == AntiAliasing::Taa {
+        if self.anti_aliasing == AntiAliasing::Taa
+            && let Some(viewport) = viewports.first()
+        {
             let inverse_current_view_projection = current_view_projection
                 .invert()
                 .ok_or_else(|| anyhow!("The camera view-projection matrix is not invertible"))?;
             let previous_view_projection = if self.history_valid {
                 let previous_camera_position = self
                     .previous_camera_position
-                    .unwrap_or(viewports[0].camera.position);
-                let origin_delta = viewports[0]
+                    .unwrap_or(viewport.camera.position);
+                let origin_delta = viewport
                     .camera
                     .position
                     .relative_to(previous_camera_position);
@@ -1952,6 +1873,11 @@ impl Renderer {
             .enumerate()
         {
             let [x, y, width, height] = viewport.camera.viewport_pixels;
+            let (render_x, render_y) = if self.anti_aliasing == AntiAliasing::Taa {
+                (x, y)
+            } else {
+                (0, 0)
+            };
             let target = &self.viewport_targets[viewport_index];
             let scene_color_view = if self.anti_aliasing == AntiAliasing::Taa {
                 &self
@@ -1994,8 +1920,15 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.background_pipeline);
-                pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
-                pass.set_scissor_rect(x, y, width, height);
+                pass.set_viewport(
+                    render_x as f32,
+                    render_y as f32,
+                    width as f32,
+                    height as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(render_x, render_y, width, height);
                 pass.set_bind_group(0, &bindings.background_bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -2025,8 +1958,15 @@ impl Renderer {
             });
 
             pass.set_pipeline(&self.render_pipeline);
-            pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
-            pass.set_scissor_rect(x, y, width, height);
+            pass.set_viewport(
+                render_x as f32,
+                render_y as f32,
+                width as f32,
+                height as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(render_x, render_y, width, height);
             pass.set_bind_group(3, &bindings.environment_bind_group, &[]);
             if !viewport.draw_items.is_empty() {
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
@@ -2264,7 +2204,12 @@ impl Renderer {
             }
 
             if !viewport.sprite_draws.is_empty() {
-                let [_, _, width, height] = viewport.camera.viewport_pixels;
+                let [x, y, width, height] = viewport.camera.viewport_pixels;
+                let (render_x, render_y) = if self.anti_aliasing == AntiAliasing::Taa {
+                    (x, y)
+                } else {
+                    (0, 0)
+                };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Viewport 2D Overlay Pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2283,8 +2228,15 @@ impl Renderer {
                 });
                 pass.set_pipeline(&self.ui_pipeline);
                 pass.set_vertex_buffer(0, self.ui_vertex_buffer.slice(..));
-                pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
-                pass.set_scissor_rect(0, 0, width, height);
+                pass.set_viewport(
+                    render_x as f32,
+                    render_y as f32,
+                    width as f32,
+                    height as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(render_x, render_y, width, height);
                 for draw in &ui_draw_calls[viewport.sprite_draws.clone()] {
                     pass.set_bind_group(0, &draw.bind_group, &[]);
                     pass.draw(draw.vertices.clone(), 0..1);
@@ -2292,9 +2244,9 @@ impl Renderer {
             }
         }
 
-        if !ui_draw_calls.is_empty() {
+        if !ui_overlay_draws.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("2D Overlay Pass"),
+                label: Some("Viewport Composite Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -2311,35 +2263,70 @@ impl Renderer {
             });
             pass.set_pipeline(&self.ui_pipeline);
             pass.set_vertex_buffer(0, self.ui_vertex_buffer.slice(..));
+            pass.set_viewport(
+                0.0,
+                0.0,
+                self.config.width as f32,
+                self.config.height as f32,
+                0.0,
+                1.0,
+            );
             pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
             for draw in &ui_draw_calls[ui_overlay_draws] {
-                if let Some(clip) = draw.clip_rect {
-                    let left = clip.x.floor().max(0.0).min(self.config.width as f32) as u32;
-                    let top = clip.y.floor().max(0.0).min(self.config.height as f32) as u32;
-                    let right = (clip.x + clip.width)
-                        .ceil()
-                        .max(left as f32)
-                        .min(self.config.width as f32) as u32;
-                    let bottom = (clip.y + clip.height)
-                        .ceil()
-                        .max(top as f32)
-                        .min(self.config.height as f32) as u32;
-                    pass.set_scissor_rect(left, top, right - left, bottom - top);
-                }
                 pass.set_bind_group(0, &draw.bind_group, &[]);
                 pass.draw(draw.vertices.clone(), 0..1);
             }
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point,
+        };
+        let command_buffers = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            paint_jobs,
+            &screen_descriptor,
+        );
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            self.egui_renderer
+                .render(&mut pass.forget_lifetime(), paint_jobs, &screen_descriptor);
+        }
+        self.queue.submit(
+            command_buffers
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
         self.queue.present(output);
         if self.anti_aliasing == AntiAliasing::Taa {
-            self.history_index = 1 - self.history_index;
-            self.taa_frame_index = self.taa_frame_index.wrapping_add(1);
-            self.history_valid = true;
-            self.previous_view_projection = unjittered_view_projection;
-            self.previous_camera_position =
-                viewports.first().map(|viewport| viewport.camera.position);
+            if let Some(viewport) = viewports.first() {
+                self.history_index = 1 - self.history_index;
+                self.taa_frame_index = self.taa_frame_index.wrapping_add(1);
+                self.history_valid = true;
+                self.previous_view_projection = unjittered_view_projection;
+                self.previous_camera_position = Some(viewport.camera.position);
+            } else {
+                self.history_valid = false;
+                self.previous_camera_position = None;
+                self.taa_frame_index = 0;
+            }
         }
         Ok(())
     }
@@ -2878,32 +2865,56 @@ fn world_transform_2d(parent: ChunkAwareTransform, object: &Object) -> ChunkAwar
     }
 }
 
-fn viewport_pixels(rect: UiRectF) -> Option<[u32; 4]> {
-    if !rect.width.is_finite() || !rect.height.is_finite() {
-        return None;
-    }
-
-    let width = rect.width.ceil().max(0.0) as u32;
-    let height = rect.height.ceil().max(0.0) as u32;
+fn viewport_pixels(width: u32, height: u32) -> Option<[u32; 4]> {
     (width > 0 && height > 0).then_some([0, 0, width, height])
 }
 
+fn egui_rect_to_viewport_pixels(
+    rect: egui::Rect,
+    pixels_per_point: f32,
+    surface_width: u32,
+    surface_height: u32,
+) -> Option<[u32; 4]> {
+    let coordinates = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
+    if !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+        || coordinates.iter().any(|coordinate| !coordinate.is_finite())
+    {
+        return None;
+    }
+
+    let surface_width = surface_width as f32;
+    let surface_height = surface_height as f32;
+    let x_min = (rect.min.x * pixels_per_point)
+        .floor()
+        .clamp(0.0, surface_width) as u32;
+    let y_min = (rect.min.y * pixels_per_point)
+        .floor()
+        .clamp(0.0, surface_height) as u32;
+    let x_max = (rect.max.x * pixels_per_point)
+        .ceil()
+        .clamp(0.0, surface_width) as u32;
+    let y_max = (rect.max.y * pixels_per_point)
+        .ceil()
+        .clamp(0.0, surface_height) as u32;
+
+    viewport_pixels(x_max.saturating_sub(x_min), y_max.saturating_sub(y_min))
+        .map(|[_, _, width, height]| [x_min, y_min, width, height])
+}
+
+#[cfg(test)]
 fn find_viewports(
     scene: &Scene,
     surface_width: u32,
     surface_height: u32,
 ) -> Result<Vec<ViewportFrame>> {
-    let surface = UiRectF {
-        x: 0.0,
-        y: 0.0,
-        width: surface_width as f32,
-        height: surface_height as f32,
+    let Some(bounds) = viewport_pixels(surface_width, surface_height) else {
+        return Ok(Vec::new());
     };
-    let display_nodes = collect_ui_nodes(scene, surface)
-        .into_iter()
-        .map(|node| (node.object.identity(), (node.rect, node.visible)))
-        .collect::<HashMap<_, _>>();
+    find_viewports_in_rect(scene, bounds)
+}
 
+fn find_viewports_in_rect(scene: &Scene, viewport_bounds: [u32; 4]) -> Result<Vec<ViewportFrame>> {
     fn find_camera(
         object: &Object,
         parent_transform: ChunkAwareTransform,
@@ -2990,10 +3001,12 @@ fn find_viewports(
     }
 
     fn visit(
+        scene: &Scene,
         object: &Object,
         parent_transform: ChunkAwareTransform,
         parent_transform_2d: ChunkAwareTransform,
-        display_nodes: &HashMap<usize, (UiRectF, bool)>,
+        viewport_bounds: [u32; 4],
+        scene_wide_id: Option<usize>,
         viewports: &mut Vec<ViewportFrame>,
     ) -> Result<()> {
         let world_transform = world_transform_3d(parent_transform, object);
@@ -3002,19 +3015,15 @@ fn find_viewports(
             .component_status::<Viewport>()
             .is_some_and(|status| status.is_active())
         {
-            if !object
-                .component_status::<UiViewport>()
-                .is_some_and(|status| status.is_active())
-            {
-                bail!(
-                    "Viewport '{}' must have a UiViewport and UiLayout on the same object",
-                    object.name()
-                );
+            let scene_wide = object
+                .component_status::<ViewportScene>()
+                .is_some_and(|status| status.is_active());
+            let is_selected =
+                scene_wide_id.map_or(!scene_wide, |id| scene_wide && object.identity() == id);
+            if is_selected && !viewports.is_empty() {
+                bail!("Only one full-window Viewport is currently supported");
             }
-            if let Some((display_rect, visible)) = display_nodes.get(&object.identity()).copied()
-                && visible
-                && let Some(pixel_viewport) = viewport_pixels(display_rect)
-            {
+            if is_selected && viewport_bounds[2] > 0 && viewport_bounds[3] > 0 {
                 let mut camera = None;
                 find_camera(
                     object,
@@ -3022,181 +3031,156 @@ fn find_viewports(
                     parent_transform_2d,
                     true,
                     &object.name(),
-                    pixel_viewport,
+                    viewport_bounds,
                     &mut camera,
                 )?;
-                let camera = camera.ok_or_else(|| {
-                    anyhow!(
-                        "Viewport '{}' has no active camera in its descendants",
-                        object.name()
-                    )
-                })?;
-                viewports.push(ViewportFrame {
-                    root: object.clone(),
-                    display_object_id: object.identity(),
-                    parent_transform,
-                    parent_transform_2d,
-                    camera,
-                    light_uniform: LightUniform::zeroed(),
-                    environment_uniform: EnvironmentUniform::from_environment(None),
-                    background: BackgroundUniform { color: [0.0; 4] },
-                    draw_items: 0..0,
-                    collider_draw_items: 0..0,
-                    sprite_draws: 0..0,
-                });
-            } else if !display_nodes.contains_key(&object.identity()) {
-                bail!(
-                    "Viewport '{}' requires an active UiLayout and UiViewport display",
-                    object.name()
-                );
+                if scene_wide && camera.is_none() {
+                    for root in scene.objects() {
+                        if root
+                            .component_status::<ViewportScene>()
+                            .is_some_and(|status| status.is_active())
+                            && !has_active_viewport(&root)
+                        {
+                            continue;
+                        }
+                        find_camera(
+                            &root,
+                            ChunkAwareTransform::identity(),
+                            ChunkAwareTransform::identity(),
+                            true,
+                            &object.name(),
+                            viewport_bounds,
+                            &mut camera,
+                        )?;
+                        if camera.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if let Some(camera) = camera {
+                    viewports.push(ViewportFrame {
+                        root: object.clone(),
+                        display_object_id: object.identity(),
+                        scene_wide,
+                        parent_transform,
+                        parent_transform_2d,
+                        camera,
+                        light_uniform: LightUniform::zeroed(),
+                        environment_uniform: EnvironmentUniform::from_environment(None),
+                        background: BackgroundUniform { color: [0.0; 4] },
+                        draw_items: 0..0,
+                        collider_draw_items: 0..0,
+                        sprite_draws: 0..0,
+                    });
+                }
             }
         }
 
         for child in object.children() {
             visit(
+                scene,
                 &child,
                 world_transform,
                 world_transform_2d,
-                display_nodes,
+                viewport_bounds,
+                scene_wide_id,
                 viewports,
             )?;
         }
         Ok(())
     }
 
+    let scene_wide_viewports = scene
+        .descendants()
+        .filter(|object| {
+            object
+                .component_status::<Viewport>()
+                .is_some_and(|status| status.is_active())
+                && object
+                    .component_status::<ViewportScene>()
+                    .is_some_and(|status| status.is_active())
+        })
+        .map(|object| object.identity())
+        .collect::<Vec<_>>();
+    let scene_wide_id = scene_wide_viewports.last().copied();
     let mut viewports = Vec::new();
     for object in scene.objects() {
         visit(
+            scene,
             &object,
             ChunkAwareTransform::identity(),
             ChunkAwareTransform::identity(),
-            &display_nodes,
+            viewport_bounds,
+            scene_wide_id,
             &mut viewports,
         )?;
     }
     Ok(viewports)
 }
 
-fn collect_ui_draws(
+fn viewport_scene_roots(
     scene: &Scene,
+    viewport: &ViewportFrame,
+) -> Vec<(Object, ChunkAwareTransform, ChunkAwareTransform)> {
+    if viewport.scene_wide {
+        scene
+            .objects()
+            .map(|root| {
+                (
+                    root,
+                    ChunkAwareTransform::identity(),
+                    ChunkAwareTransform::identity(),
+                )
+            })
+            .collect()
+    } else {
+        vec![(
+            viewport.root.clone(),
+            viewport.parent_transform,
+            viewport.parent_transform_2d,
+        )]
+    }
+}
+
+fn collect_viewport_composite_draws(
+    viewports: &[ViewportFrame],
+    viewport_images: &HashMap<usize, ViewportImage>,
     width: u32,
     height: u32,
-    white_texture: &Rc<Texture>,
-    default_font_atlas: &UiFontAtlas,
-    custom_font_atlases: &HashMap<String, UiFontAtlas>,
-    viewport_images: &HashMap<usize, ViewportImage>,
 ) -> Result<Vec<PendingUiDraw>> {
-    let root_rect = UiRectF {
-        x: 0.0,
-        y: 0.0,
-        width: width as f32,
-        height: height as f32,
-    };
     let mut draws = Vec::new();
     let mut order = 0;
-    for node in collect_ui_nodes(scene, root_rect) {
-        let object = &node.object;
-        let rect = node.rect;
-        if !node.visible
-            || rect.width <= 0.0
-            || rect.height <= 0.0
-            || node.clip_rect.width <= 0.0
-            || node.clip_rect.height <= 0.0
-        {
-            continue;
-        }
-        let z_index = node.z_index;
-        let clip = Some(node.clip_rect);
-        if object
-            .component_status::<UiFrame>()
-            .is_some_and(|status| status.is_active())
-            && let Some(frame) = object.get_component::<UiFrame>()
-        {
-            let vertices = ui_rect_vertices(rect, frame.color(), width, height);
-            push_ui_draw(
-                vertices,
-                Rc::clone(white_texture),
-                z_index,
-                &mut order,
-                clip,
-                &mut draws,
-            );
-        }
-        if object
-            .component_status::<UiButton>()
-            .is_some_and(|status| status.is_active())
-            && let Some(button) = object.get_component::<UiButton>()
-        {
-            let vertices = ui_rect_vertices(rect, button.background_color(), width, height);
-            push_ui_draw(
-                vertices,
-                Rc::clone(white_texture),
-                z_index,
-                &mut order,
-                clip,
-                &mut draws,
-            );
-        }
-        if object
-            .component_status::<UiImage>()
-            .is_some_and(|status| status.is_active())
-            && let Some(image) = object.get_component::<UiImage>()
-        {
-            let texture = image.texture().cloned().ok_or_else(|| {
-                anyhow!(
-                    "UI image '{}' has no loaded texture; load it through Scene::load",
-                    image.image_path()
-                )
-            })?;
-            let vertices = ui_rect_vertices(rect, image.tint(), width, height);
-            push_ui_draw(vertices, texture, z_index, &mut order, clip, &mut draws);
-        }
-        if object
-            .component_status::<UiViewport>()
-            .is_some_and(|status| status.is_active())
-        {
-            let viewport_image = viewport_images.get(&object.identity()).ok_or_else(|| {
-                anyhow!(
-                    "UI viewport '{}' has no active Viewport on the same object",
-                    object.name()
-                )
-            })?;
-            let [u, v] = viewport_image.uv_max;
-            let uvs = [[0.0, 0.0], [u, 0.0], [u, v], [0.0, v]];
-            let vertices = ui_rect_vertices_with_uv(rect, [1.0; 4], uvs, width, height);
-            push_ui_draw(
-                vertices,
-                Rc::clone(&viewport_image.texture),
-                z_index,
-                &mut order,
-                clip,
-                &mut draws,
-            );
-        }
-        if object
-            .component_status::<UiText>()
-            .is_some_and(|status| status.is_active())
-            && let Some(text) = object.get_component::<UiText>()
-        {
-            let font_atlas = if let Some(font_path) = text.font_path() {
-                custom_font_atlases.get(font_path).ok_or_else(|| {
-                    anyhow!(
-                        "UI text font '{font_path}' is not loaded; load it through Scene::load or Renderer::load_font_asset"
-                    )
-                })?
-            } else {
-                default_font_atlas
-            };
-            let vertices = ui_text_vertices(&text, rect, width, height, &font_atlas.metrics);
-            push_ui_draw(
-                vertices,
-                Rc::clone(&font_atlas.texture),
-                z_index,
-                &mut order,
-                clip,
-                &mut draws,
-            );
-        }
+    for viewport in viewports {
+        let image = viewport_images
+            .get(&viewport.display_object_id)
+            .ok_or_else(|| anyhow!("Viewport output texture was not created"))?;
+        let [x, y, viewport_width, viewport_height] = viewport.camera.viewport_pixels;
+        let [u_min, v_min] = image.uv_min;
+        let [u_max, v_max] = image.uv_max;
+        let vertices = ui_rect_vertices_with_uv(
+            UiRectF {
+                x: x as f32,
+                y: y as f32,
+                width: viewport_width as f32,
+                height: viewport_height as f32,
+            },
+            [1.0; 4],
+            [
+                [u_min, v_min],
+                [u_max, v_min],
+                [u_max, v_max],
+                [u_min, v_max],
+            ],
+            width,
+            height,
+        );
+        push_ui_draw(
+            vertices,
+            Rc::clone(&image.texture),
+            0,
+            &mut order,
+            &mut draws,
+        );
     }
     draws.sort_by_key(|draw| (draw.z_index, draw.order));
     Ok(draws)
@@ -3204,6 +3188,7 @@ fn collect_ui_draws(
 
 fn collect_sprite_draws(
     viewport: &ViewportFrame,
+    scene: &Scene,
     white_texture: &Rc<Texture>,
     chunk_render_distance: u32,
 ) -> Result<Vec<PendingUiDraw>> {
@@ -3211,13 +3196,14 @@ fn collect_sprite_draws(
         object: &Object,
         parent_transform: ChunkAwareTransform,
         root: bool,
+        skip_nested_viewports: bool,
         viewport: &ViewportFrame,
         white_texture: &Rc<Texture>,
         chunk_render_distance: u32,
         order: &mut usize,
         draws: &mut Vec<PendingUiDraw>,
     ) -> Result<()> {
-        if !root && has_active_viewport(object) {
+        if skip_nested_viewports && !root && has_active_viewport(object) {
             return Ok(());
         }
         let world_transform = world_transform_2d(parent_transform, object);
@@ -3255,7 +3241,7 @@ fn collect_sprite_draws(
                     [clip.x / clip.w, clip.y / clip.w]
                 });
                 let vertices = quad_vertices(clip_positions, sprite.color());
-                push_ui_draw(vertices, texture, sprite.z_index(), order, None, draws);
+                push_ui_draw(vertices, texture, sprite.z_index(), order, draws);
             }
         }
         for child in object.children() {
@@ -3263,6 +3249,7 @@ fn collect_sprite_draws(
                 &child,
                 world_transform,
                 false,
+                skip_nested_viewports,
                 viewport,
                 white_texture,
                 chunk_render_distance,
@@ -3278,16 +3265,19 @@ fn collect_sprite_draws(
     }
     let mut draws = Vec::new();
     let mut order = 0;
-    visit(
-        &viewport.root,
-        viewport.parent_transform_2d,
-        true,
-        viewport,
-        white_texture,
-        chunk_render_distance,
-        &mut order,
-        &mut draws,
-    )?;
+    for (root, _, parent_transform_2d) in viewport_scene_roots(scene, viewport) {
+        visit(
+            &root,
+            parent_transform_2d,
+            true,
+            !viewport.scene_wide,
+            viewport,
+            white_texture,
+            chunk_render_distance,
+            &mut order,
+            &mut draws,
+        )?;
+    }
     draws.sort_by_key(|draw| (draw.z_index, draw.order));
     Ok(draws)
 }
@@ -3308,7 +3298,6 @@ fn build_ui_draw_calls(
         calls.push(UiDrawCall {
             vertices: start..end,
             bind_group,
-            clip_rect: draw.clip_rect,
         });
     }
     (vertices, calls)
@@ -3319,7 +3308,6 @@ fn push_ui_draw(
     texture: Rc<Texture>,
     z_index: i32,
     order: &mut usize,
-    clip_rect: Option<UiRectF>,
     draws: &mut Vec<PendingUiDraw>,
 ) {
     if vertices.is_empty() {
@@ -3330,11 +3318,11 @@ fn push_ui_draw(
         texture,
         z_index,
         order: *order,
-        clip_rect,
     });
     *order += 1;
 }
 
+#[cfg(test)]
 fn ui_rect_vertices(
     rect: UiRectF,
     color: [f32; 4],
@@ -3387,79 +3375,6 @@ fn quad_vertices(positions: [[f32; 2]; 4], color: [f32; 4]) -> Vec<UiVertex> {
         .collect()
 }
 
-fn ui_text_vertices(
-    text: &UiText,
-    rect: UiRectF,
-    surface_width: u32,
-    surface_height: u32,
-    font: &UiFontMetrics,
-) -> Vec<UiVertex> {
-    if surface_width == 0 || surface_height == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
-        return Vec::new();
-    }
-
-    let scale = text.text_size() / UI_FONT_SIZE;
-    let line_height = (font.line_height * scale).max(1.0).round();
-    let mut cursor_x = rect.x;
-    let mut baseline = (rect.y + font.ascent * scale).round();
-    let mut vertices = Vec::new();
-    let pad = 1.0 * scale;
-
-    for character in text.text().chars() {
-        if character == '\n' {
-            cursor_x = rect.x;
-            baseline += line_height;
-            continue;
-        }
-
-        let glyph = font
-            .glyphs
-            .get(&character)
-            .or_else(|| font.glyphs.get(&'?'));
-        let Some(glyph) = glyph else {
-            continue;
-        };
-
-        let advance = glyph.advance_width * scale;
-        let glyph_extent = ((glyph.xmin + glyph.width as i32) as f32 * scale).max(advance);
-
-        if cursor_x > rect.x && cursor_x + glyph_extent > rect.x + rect.width {
-            cursor_x = rect.x;
-            baseline += line_height;
-        }
-
-        if baseline > rect.y + rect.height {
-            break;
-        }
-
-        if glyph.width > 0 && glyph.height > 0 {
-            let glyph_rect = UiRectF {
-                x: cursor_x + glyph.xmin as f32 * scale - pad,
-                y: baseline - (glyph.ymin as f32 + glyph.height as f32) * scale - pad,
-                width: glyph.width as f32 * scale + pad * 2.0,
-                height: glyph.height as f32 * scale + pad * 2.0,
-            };
-            let uv = glyph.uv;
-            vertices.extend(ui_rect_vertices_with_uv(
-                glyph_rect,
-                text.color(),
-                [
-                    [uv[0], uv[1]],
-                    [uv[2], uv[1]],
-                    [uv[2], uv[3]],
-                    [uv[0], uv[3]],
-                ],
-                surface_width,
-                surface_height,
-            ));
-        }
-
-        cursor_x += advance;
-    }
-
-    vertices
-}
-
 fn has_active_viewport(object: &Object) -> bool {
     object
         .component_status::<Viewport>()
@@ -3509,19 +3424,34 @@ fn halton(mut index: u32, base: u32) -> f32 {
     value
 }
 
+#[cfg(test)]
 fn collect_lights(
     root: &Object,
     parent_transform: ChunkAwareTransform,
     camera_position: ChunkPosition3D,
+) -> Result<LightUniform> {
+    let roots = [(
+        root.clone(),
+        parent_transform,
+        ChunkAwareTransform::identity(),
+    )];
+    collect_lights_for_roots(&roots, camera_position, true)
+}
+
+fn collect_lights_for_roots(
+    roots: &[(Object, ChunkAwareTransform, ChunkAwareTransform)],
+    camera_position: ChunkPosition3D,
+    skip_nested_viewports: bool,
 ) -> Result<LightUniform> {
     fn visit(
         object: &Object,
         parent_transform: ChunkAwareTransform,
         camera_position: ChunkPosition3D,
         root: bool,
+        skip_nested_viewports: bool,
         lights: &mut Vec<GpuLight>,
     ) {
-        if !root && has_active_viewport(object) {
+        if skip_nested_viewports && !root && has_active_viewport(object) {
             return;
         }
         let world_transform = world_transform_3d(parent_transform, object);
@@ -3568,16 +3498,32 @@ fn collect_lights(
         }
 
         for child in object.children() {
-            visit(&child, world_transform, camera_position, false, lights);
+            visit(
+                &child,
+                world_transform,
+                camera_position,
+                false,
+                skip_nested_viewports,
+                lights,
+            );
         }
     }
 
     let mut lights = Vec::new();
-    visit(root, parent_transform, camera_position, true, &mut lights);
+    for (root, parent_transform, _) in roots {
+        visit(
+            root,
+            *parent_transform,
+            camera_position,
+            true,
+            skip_nested_viewports,
+            &mut lights,
+        );
+    }
 
     if lights.len() > MAX_LIGHTS_PER_SCENE {
         bail!(
-            "Viewport subtree has {} active lights; the renderer supports at most {}",
+            "Viewport render scope has {} active lights; the renderer supports at most {}",
             lights.len(),
             MAX_LIGHTS_PER_SCENE
         );
@@ -3589,12 +3535,35 @@ fn collect_lights(
     Ok(uniform)
 }
 
+#[cfg(test)]
 fn collect_draw_items(
     object: &Object,
     parent_transform: ChunkAwareTransform,
     camera_position: ChunkPosition3D,
     chunk_render_distance: u32,
     frustum: Option<&Frustum>,
+    resolve_primitive: &mut impl FnMut(PrimitiveShape) -> Result<Rc<Model>>,
+    draw_items: &mut Vec<DrawItem>,
+) -> Result<()> {
+    collect_draw_items_with_scope(
+        object,
+        parent_transform,
+        camera_position,
+        chunk_render_distance,
+        frustum,
+        true,
+        resolve_primitive,
+        draw_items,
+    )
+}
+
+fn collect_draw_items_with_scope(
+    object: &Object,
+    parent_transform: ChunkAwareTransform,
+    camera_position: ChunkPosition3D,
+    chunk_render_distance: u32,
+    frustum: Option<&Frustum>,
+    skip_nested_viewports: bool,
     resolve_primitive: &mut impl FnMut(PrimitiveShape) -> Result<Rc<Model>>,
     draw_items: &mut Vec<DrawItem>,
 ) -> Result<()> {
@@ -3605,6 +3574,7 @@ fn collect_draw_items(
         chunk_render_distance,
         true,
         frustum,
+        skip_nested_viewports,
         resolve_primitive,
         draw_items,
     )
@@ -3617,10 +3587,11 @@ fn collect_draw_items_recursive(
     chunk_render_distance: u32,
     root: bool,
     frustum: Option<&Frustum>,
+    skip_nested_viewports: bool,
     resolve_primitive: &mut impl FnMut(PrimitiveShape) -> Result<Rc<Model>>,
     draw_items: &mut Vec<DrawItem>,
 ) -> Result<()> {
-    if !root && has_active_viewport(object) {
+    if skip_nested_viewports && !root && has_active_viewport(object) {
         return Ok(());
     }
 
@@ -3681,6 +3652,7 @@ fn collect_draw_items_recursive(
             chunk_render_distance,
             false,
             frustum,
+            skip_nested_viewports,
             resolve_primitive,
             draw_items,
         )?;
@@ -3688,6 +3660,7 @@ fn collect_draw_items_recursive(
     Ok(())
 }
 
+#[cfg(test)]
 fn collect_collider_draw_items(
     object: &Object,
     parent_transform: ChunkAwareTransform,
@@ -3700,7 +3673,35 @@ fn collect_collider_draw_items(
     resolve_primitive: &mut impl FnMut(PrimitiveShape) -> Result<Rc<Model>>,
     draw_items: &mut Vec<DrawItem>,
 ) -> Result<()> {
-    if !root && has_active_viewport(object) {
+    collect_collider_draw_items_with_scope(
+        object,
+        parent_transform,
+        parent_transform_2d,
+        camera_position,
+        chunk_render_distance,
+        root,
+        camera_mode,
+        frustum,
+        true,
+        resolve_primitive,
+        draw_items,
+    )
+}
+
+fn collect_collider_draw_items_with_scope(
+    object: &Object,
+    parent_transform: ChunkAwareTransform,
+    parent_transform_2d: ChunkAwareTransform,
+    camera_position: ChunkPosition3D,
+    chunk_render_distance: u32,
+    root: bool,
+    camera_mode: CameraMode,
+    frustum: Option<&Frustum>,
+    skip_nested_viewports: bool,
+    resolve_primitive: &mut impl FnMut(PrimitiveShape) -> Result<Rc<Model>>,
+    draw_items: &mut Vec<DrawItem>,
+) -> Result<()> {
+    if skip_nested_viewports && !root && has_active_viewport(object) {
         return Ok(());
     }
 
@@ -3756,7 +3757,7 @@ fn collect_collider_draw_items(
     }
 
     for child in object.children() {
-        collect_collider_draw_items(
+        collect_collider_draw_items_with_scope(
             &child,
             world_transform,
             world_transform_2d,
@@ -3765,6 +3766,7 @@ fn collect_collider_draw_items(
             false,
             camera_mode,
             frustum,
+            skip_nested_viewports,
             resolve_primitive,
             draw_items,
         )?;
@@ -3871,12 +3873,6 @@ fn material_asset_key(material: &MaterialSettings) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::components::ui::UiSize;
-
-    fn add_viewport_display(object: &mut Object, position: UiSize, size: UiSize) {
-        object.add_component(UiLayout::new(position, size));
-        object.add_component(UiViewport);
-    }
 
     #[test]
     fn fps_accumulator_reports_interval_statistics() {
@@ -3907,18 +3903,13 @@ mod tests {
         let mut scene = Scene::new();
         let mut viewport_object = scene.create_object("Viewport");
         viewport_object.add_component(Viewport::new());
-        add_viewport_display(
-            &mut viewport_object,
-            UiSize::from_scale(0.0, 0.0),
-            UiSize::from_scale(1.0, 1.0),
-        );
 
-        let mut parent = viewport_object.create_child("Camera Parent");
+        let mut parent = viewport_object.create_object("Camera Parent");
         let mut parent_transform = Transform3D::new();
         parent_transform.override_position(Vector3::new(2.0, 0.0, 0.0));
         parent.add_component(parent_transform);
 
-        let camera_object = parent.create_child("Camera");
+        let camera_object = parent.create_object("Camera");
         let mut camera_transform = Transform3D::new();
         camera_transform.override_position(Vector3::new(1.0, 2.0, 3.0));
         camera_object.add_component(camera_transform);
@@ -3940,12 +3931,7 @@ mod tests {
         let mut scene = Scene::new();
         let mut viewport = scene.create_object("2D Viewport");
         viewport.add_component(Viewport::new());
-        add_viewport_display(
-            &mut viewport,
-            UiSize::from_scale(0.0, 0.0),
-            UiSize::from_scale(1.0, 1.0),
-        );
-        let camera = viewport.create_child("2D Camera");
+        let camera = viewport.create_object("2D Camera");
         let mut transform = Transform2D::new();
         transform.override_position(cgmath::Vector2::new(3.0, 2.0));
         camera.add_component(transform);
@@ -3966,111 +3952,72 @@ mod tests {
     }
 
     #[test]
-    fn viewport_requires_a_ui_display_target() {
+    fn viewport_uses_the_full_window_without_ui_components() {
         let mut scene = Scene::new();
         let mut viewport = scene.create_object("Viewport");
         viewport.add_component(Viewport::new());
-        let camera = viewport.create_child("Camera");
+        let camera = viewport.create_object("Camera");
         camera.add_component(Transform3D::new());
         camera.add_component(Camera::new_3d(1.0));
 
+        let viewports = find_viewports(&scene, 800, 600).unwrap();
+        assert_eq!(viewports.len(), 1);
+        assert_eq!(viewports[0].camera.viewport_pixels, [0, 0, 800, 600]);
+    }
+
+    #[test]
+    fn viewport_without_a_camera_and_scene_without_a_viewport_are_safe() {
+        let mut scene = Scene::new();
+        scene
+            .create_object("Viewport")
+            .add_component(Viewport::new());
+        assert!(find_viewports(&scene, 800, 600).unwrap().is_empty());
+
+        let scene = Scene::new();
+        assert!(find_viewports(&scene, 800, 600).unwrap().is_empty());
+    }
+
+    #[test]
+    fn renderer_rejects_multiple_full_window_viewports() {
+        let mut scene = Scene::new();
+        for name in ["Viewport One", "Viewport Two"] {
+            let mut viewport = scene.create_object(name);
+            viewport.add_component(Viewport::new());
+            let camera = viewport.create_object("Camera");
+            camera.add_component(Transform3D::new());
+            camera.add_component(Camera::new_3d(1.0));
+        }
+
         let Err(error) = find_viewports(&scene, 800, 600) else {
-            panic!("viewport without a UI target should fail");
+            panic!("multiple full-window viewports should be rejected");
         };
-        assert!(error.to_string().contains("UiViewport"));
+        assert!(error.to_string().contains("Only one full-window Viewport"));
     }
 
     #[test]
-    fn ui_layout_combines_parent_scale_pixel_offsets_and_anchor() {
-        let layout = {
-            let mut layout = UiLayout::new(
-                crate::core::components::ui::UiSize::new(
-                    UiDimension::new(0.5, 10.0),
-                    UiDimension::new(0.25, 20.0),
-                ),
-                crate::core::components::ui::UiSize::new(
-                    UiDimension::new(0.5, -20.0),
-                    UiDimension::new(0.0, 100.0),
-                ),
-            );
-            layout.set_anchor_point(cgmath::Vector2::new(0.5, 0.5));
-            layout
-        };
-        let rect = resolve_layout_rect(
-            &layout,
-            UiRect {
-                x: 100.0,
-                y: 50.0,
-                width: 800.0,
-                height: 600.0,
-            },
-        );
+    fn egui_viewport_rect_converts_points_and_clamps_to_surface() {
+        let rect = egui::Rect::from_min_max(egui::pos2(10.25, 20.5), egui::pos2(80.1, 40.1));
+        let clipped = egui::Rect::from_min_max(egui::pos2(-10.25, 20.5), egui::pos2(80.1, 90.1));
 
-        assert_eq!(rect.x, 320.0);
-        assert_eq!(rect.y, 170.0);
-        assert_eq!(rect.width, 380.0);
-        assert_eq!(rect.height, 100.0);
+        assert_eq!(
+            egui_rect_to_viewport_pixels(rect, 1.5, 200, 120),
+            Some([15, 30, 106, 31])
+        );
+        assert_eq!(
+            egui_rect_to_viewport_pixels(clipped, 1.5, 100, 60),
+            Some([0, 30, 100, 30])
+        );
     }
 
     #[test]
-    fn ui_anchor_defaults_to_top_left_and_can_be_set_or_cleared() {
-        let mut layout = UiLayout::new(
-            UiSize::from_offset(0.0, 0.0),
-            UiSize::from_offset(20.0, 10.0),
-        );
-        let parent = UiRect {
-            x: 30.0,
-            y: 40.0,
-            width: 100.0,
-            height: 80.0,
-        };
+    fn egui_viewport_rect_rejects_empty_bounds() {
+        let rect = egui::Rect::from_min_max(egui::pos2(20.0, 10.0), egui::pos2(10.0, 5.0));
 
-        assert_eq!(layout.anchor_point(), cgmath::Vector2::new(0.0, 0.0));
-        let top_left_rect = resolve_layout_rect(&layout, parent);
-        assert_eq!((top_left_rect.x, top_left_rect.y), (30.0, 40.0));
-
-        layout.set_anchor_point(cgmath::Vector2::new(1.0, 1.0));
-        let bottom_right_rect = resolve_layout_rect(&layout, parent);
-        assert_eq!((bottom_right_rect.x, bottom_right_rect.y), (10.0, 30.0));
-
-        layout.clear_anchor_point();
-        assert_eq!(layout.anchor_point(), cgmath::Vector2::new(0.0, 0.0));
+        assert_eq!(egui_rect_to_viewport_pixels(rect, 1.0, 100, 100), None);
     }
 
     #[test]
-    fn ui_root_uses_screen_scale_and_children_use_parent_scale() {
-        let mut root_layout = UiLayout::new(
-            UiSize::from_scale_and_offset(0.5, 0.5, 0.0, 0.0),
-            UiSize::from_offset(400.0, 300.0),
-        );
-        root_layout.set_anchor_point(cgmath::Vector2::new(0.5, 0.5));
-        let root_rect = resolve_layout_rect(
-            &root_layout,
-            UiRect {
-                x: 0.0,
-                y: 0.0,
-                width: 1280.0,
-                height: 720.0,
-            },
-        );
-        assert_eq!(root_rect.x, 440.0);
-        assert_eq!(root_rect.y, 210.0);
-
-        let mut child_layout = UiLayout::new(
-            UiSize::from_scale_and_offset(0.5, 0.5, 10.0, -5.0),
-            UiSize::from_scale_and_offset(0.5, 0.5, -20.0, 10.0),
-        );
-        child_layout.set_anchor_point(cgmath::Vector2::new(0.5, 0.5));
-        let child_rect = resolve_layout_rect(&child_layout, root_rect);
-
-        assert_eq!(child_rect.x, 560.0);
-        assert_eq!(child_rect.y, 275.0);
-        assert_eq!(child_rect.width, 180.0);
-        assert_eq!(child_rect.height, 160.0);
-    }
-
-    #[test]
-    fn ui_rectangles_convert_top_left_pixel_coordinates_to_clip_space() {
+    fn viewport_composite_rectangles_convert_pixels_to_clip_space() {
         let vertices = ui_rect_vertices(
             UiRectF {
                 x: 25.0,
@@ -4089,92 +4036,27 @@ mod tests {
     }
 
     #[test]
-    fn ui_text_uses_antialiased_case_sensitive_glyphs() {
-        let font = rasterize_ui_font(
-            include_bytes!("../../../res/fonts/InterVariable.ttf"),
-            "test Inter",
-        )
-        .expect("bundled UI font should rasterize");
-        let text = UiText::new("Aa");
-        let vertices = ui_text_vertices(
-            &text,
-            UiRectF {
-                x: 0.0,
-                y: 0.0,
-                width: 100.0,
-                height: 100.0,
-            },
-            100,
-            100,
-            &font.metrics,
-        );
-
-        assert_eq!(vertices.len(), 2 * 6);
-        assert_ne!(
-            font.metrics.glyphs[&'A'].advance_width,
-            font.metrics.glyphs[&'a'].advance_width
-        );
-        assert!(
-            font.image
-                .pixels()
-                .any(|pixel| (1..255).contains(&pixel[3]))
-        );
-    }
-
-    #[test]
-    fn custom_font_asset_produces_antialiased_glyphs() {
-        let font = rasterize_ui_font(
-            include_bytes!("../../../res/fonts/JetBrainsMono-Light.ttf"),
-            "JetBrains Mono Light",
-        )
-        .expect("JetBrains Mono Light should rasterize");
-
-        assert!(font.metrics.glyphs.contains_key(&'a'));
-        assert!(
-            font.image
-                .pixels()
-                .any(|pixel| (1..255).contains(&pixel[3]))
-        );
-    }
-
-    #[test]
-    fn active_camera_selects_the_view_and_ui_layout_sets_viewport_size() {
+    fn active_camera_selects_the_view_and_viewport_fills_the_window() {
         let mut scene = Scene::new();
         let mut left = scene.create_object("Left Viewport");
         left.add_component(Viewport::new());
-        add_viewport_display(
-            &mut left,
-            UiSize::from_scale(0.0, 0.0),
-            UiSize::from_scale(0.5, 1.0),
-        );
 
-        let first = left.create_child("Inactive Camera");
+        let first = left.create_object("Inactive Camera");
         first.add_component(Transform3D::new());
         let mut first_camera = Camera::new_3d(1.0);
         first_camera.set_active(false);
         first.add_component(first_camera);
 
-        let mut camera_parent = left.create_child("Camera Parent");
+        let mut camera_parent = left.create_object("Camera Parent");
         let mut parent_transform = Transform3D::new();
         parent_transform.override_position(Vector3::new(5.0, 0.0, 0.0));
         camera_parent.add_component(parent_transform);
-        let active_camera_object = camera_parent.create_child("Active Camera");
+        let active_camera_object = camera_parent.create_object("Active Camera");
         active_camera_object.add_component(Transform3D::new());
         active_camera_object.add_component(Camera::new_3d(1.0));
 
-        let mut right = scene.create_object("Right Viewport");
-        right.add_component(Viewport::new());
-        add_viewport_display(
-            &mut right,
-            UiSize::from_scale(0.5, 0.0),
-            UiSize::from_scale(0.5, 1.0),
-        );
-        let right_camera = right.create_child("Camera");
-        right_camera.add_component(Transform3D::new());
-        right_camera.add_component(Camera::new_3d(1.0));
-
         let viewports = find_viewports(&scene, 800, 600).unwrap();
-        assert_eq!(viewports.len(), 2);
+        assert_eq!(viewports.len(), 1);
         assert_eq!(
             viewports[0]
                 .camera
@@ -4182,8 +4064,7 @@ mod tests {
                 .relative_to(ChunkPosition3D::origin(0.0)),
             Vector3::new(5.0, 0.0, 0.0)
         );
-        assert_eq!(viewports[0].camera.viewport_pixels, [0, 0, 400, 600]);
-        assert_eq!(viewports[1].camera.viewport_pixels, [0, 0, 400, 600]);
+        assert_eq!(viewports[0].camera.viewport_pixels, [0, 0, 800, 600]);
 
         first
             .get_component_mut::<Camera>()
@@ -4205,13 +4086,8 @@ mod tests {
         let mut scene = Scene::new();
         let mut viewport = scene.create_object("Viewport");
         viewport.add_component(Viewport::new());
-        add_viewport_display(
-            &mut viewport,
-            UiSize::from_scale(0.0, 0.0),
-            UiSize::from_scale(1.0, 1.0),
-        );
         for _ in 0..2 {
-            let camera = viewport.create_child("Camera");
+            let camera = viewport.create_object("Camera");
             camera.add_component(Transform3D::new());
             camera.add_component(Camera::new_3d(1.0));
         }
@@ -4230,11 +4106,11 @@ mod tests {
             materials: Vec::new(),
             bounds: BoundingSphere::default(),
         });
-        let world_object = viewport.create_child("World Object");
+        let world_object = viewport.create_object("World Object");
         world_object.add_component(Transform3D::new());
         world_object.add_component(Mesh3D::new(Rc::clone(&model)));
 
-        let nested_viewport = viewport.create_child("Nested Viewport");
+        let nested_viewport = viewport.create_object("Nested Viewport");
         nested_viewport.add_component(Viewport::new());
         nested_viewport.add_component(Transform3D::new());
         nested_viewport.add_component(Mesh3D::new(Rc::clone(&model)));
@@ -4256,6 +4132,117 @@ mod tests {
         )
         .unwrap();
         assert_eq!(draw_items.len(), 1);
+    }
+
+    #[test]
+    fn scene_wide_editor_viewport_draws_sibling_meshes_and_overrides_game_viewports() {
+        let mut scene = Scene::new();
+
+        let mut game_scene_root = scene.create_object("Game Scene Root");
+        let mut game_viewport = game_scene_root.create_object("Game Viewport");
+        game_viewport.add_component(Viewport::new());
+        let game_camera = game_viewport.create_object("Game Camera");
+        game_camera.add_component(Transform3D::new());
+        game_camera.add_component(Camera::new_3d(1.0));
+
+        let model = Rc::new(Model {
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            bounds: BoundingSphere::default(),
+        });
+        let game_object = scene.create_object("Game Mesh");
+        game_object.add_component(Transform3D::new());
+        game_object.add_component(Mesh3D::new(Rc::clone(&model)));
+        let nested_game_mesh = game_viewport.create_object("Nested Game Mesh");
+        nested_game_mesh.add_component(Transform3D::new());
+        nested_game_mesh.add_component(Mesh3D::new(Rc::clone(&model)));
+
+        let mut editor_viewport = scene.create_object("Editor Viewport");
+        editor_viewport.add_component(Viewport::new());
+        editor_viewport.add_component(ViewportScene);
+        let editor_camera = editor_viewport.create_object("Editor Camera");
+        editor_camera.add_component(Transform3D::new());
+        editor_camera.add_component(Camera::new_3d(1.0));
+
+        let viewports = find_viewports(&scene, 800, 600).unwrap();
+        assert_eq!(viewports.len(), 1);
+        assert!(viewports[0].scene_wide);
+        assert_eq!(viewports[0].root.identity(), editor_viewport.identity());
+
+        let roots = viewport_scene_roots(&scene, &viewports[0]);
+        assert!(
+            roots
+                .iter()
+                .any(|(root, _, _)| root.is_same_object(&game_scene_root))
+        );
+        assert!(
+            roots
+                .iter()
+                .any(|(root, _, _)| root.is_same_object(&game_object))
+        );
+
+        let mut draw_items = Vec::new();
+        let mut resolve_primitive = |_| -> Result<Rc<Model>> { unreachable!() };
+        for (root, parent_transform, _) in &roots {
+            collect_draw_items_with_scope(
+                root,
+                *parent_transform,
+                viewports[0].camera.position,
+                0,
+                None,
+                false,
+                &mut resolve_primitive,
+                &mut draw_items,
+            )
+            .unwrap();
+        }
+        assert_eq!(draw_items.len(), 2);
+    }
+
+    #[test]
+    fn scene_wide_viewport_can_find_a_sibling_camera() {
+        let mut scene = Scene::new();
+        let viewport = scene.create_object("Game Viewport");
+        viewport.add_component(Viewport::new());
+        viewport.add_component(ViewportScene);
+
+        let camera = scene.create_object("Game Camera");
+        let mut camera_transform = Transform3D::new();
+        camera_transform.override_position(Vector3::new(0.0, 0.0, 3.0));
+        camera.add_component(camera_transform);
+        camera.add_component(Camera::new_3d(1.0));
+
+        let viewports = find_viewports(&scene, 800, 600).unwrap();
+        assert_eq!(viewports.len(), 1);
+        assert_eq!(
+            viewports[0]
+                .camera
+                .position
+                .relative_to(ChunkPosition3D::origin(0.0)),
+            Vector3::new(0.0, 0.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn later_scene_wide_viewport_takes_precedence() {
+        let mut scene = Scene::new();
+        let mut game_viewport = scene.create_object("Game Viewport");
+        game_viewport.add_component(Viewport::new());
+        game_viewport.add_component(ViewportScene);
+        let game_camera = game_viewport.create_object("Game Camera");
+        game_camera.add_component(Transform3D::new());
+        game_camera.add_component(Camera::new_3d(1.0));
+
+        let mut editor_viewport = scene.create_object("Editor Viewport");
+        editor_viewport.add_component(Viewport::new());
+        editor_viewport.add_component(ViewportScene);
+        let editor_camera = editor_viewport.create_object("Editor Camera");
+        editor_camera.add_component(Transform3D::new());
+        editor_camera.add_component(Camera::new_3d(1.0));
+
+        let viewports = find_viewports(&scene, 800, 600).unwrap();
+        assert_eq!(viewports.len(), 1);
+        assert_eq!(viewports[0].root.identity(), editor_viewport.identity());
     }
 
     #[test]
@@ -4287,9 +4274,9 @@ mod tests {
         let mut scene = Scene::new();
         let mut viewport = scene.create_object("Viewport");
         viewport.add_component(Viewport::new());
-        let first = viewport.create_child("Environment One");
+        let first = viewport.create_object("Environment One");
         first.add_component(WorldEnvironment::new());
-        let second = viewport.create_child("Environment Two");
+        let second = viewport.create_object("Environment Two");
         second.add_component(WorldEnvironment::new());
 
         assert!(find_world_environment(&viewport).is_err());
@@ -4310,7 +4297,7 @@ mod tests {
         parent.add_component(Mesh3D::new(Rc::clone(&model)));
         assert!(parent.component_status::<Mesh3D>().unwrap().is_active());
 
-        let child = parent.create_child("Child");
+        let child = parent.create_object("Child");
         let mut child_transform = Transform3D::new();
         child_transform.override_position(Vector3::new(1.0, 0.0, 0.0));
         child.add_component(child_transform);
@@ -4449,20 +4436,20 @@ mod tests {
         let mut viewport = scene.create_object("Viewport");
         viewport.add_component(Viewport::new());
 
-        let ambient = viewport.create_child("Ambient");
+        let ambient = viewport.create_object("Ambient");
         ambient.add_component(Light::ambient(Vector3::new(1.0, 1.0, 1.0), 0.2));
 
-        let directional = viewport.create_child("Directional");
+        let directional = viewport.create_object("Directional");
         directional.add_component(Transform3D::new());
         directional.add_component(Light::directional(Vector3::new(1.0, 0.9, 0.8), 0.5));
 
-        let point = viewport.create_child("Point");
+        let point = viewport.create_object("Point");
         let mut point_transform = Transform3D::new();
         point_transform.override_position(Vector3::new(2.0, 3.0, 4.0));
         point.add_component(point_transform);
         point.add_component(Light::point(Vector3::new(1.0, 0.0, 0.0), 2.0, 10.0));
 
-        let spot = viewport.create_child("Spot");
+        let spot = viewport.create_object("Spot");
         spot.add_component(Transform3D::new());
         spot.add_component(Light::spot(
             Vector3::new(0.0, 0.0, 1.0),
@@ -4498,7 +4485,7 @@ mod tests {
         viewport.add_component(Viewport::new());
         for _ in 0..=MAX_LIGHTS_PER_SCENE {
             viewport
-                .create_child("Ambient")
+                .create_object("Ambient")
                 .add_component(Light::ambient(Vector3::new(1.0, 1.0, 1.0), 0.1));
         }
 

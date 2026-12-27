@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{
     scene::Object,
-    scene::{Component, ComponentType},
+    scene::{Component, ComponentField, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -60,6 +60,10 @@ impl Collider2D {
 
     pub fn shape(&self) -> ColliderShape2D {
         sanitize_shape_2d(self.shape)
+    }
+
+    pub fn set_shape(&mut self, shape: ColliderShape2D) {
+        self.shape = sanitize_shape_2d(shape);
     }
 
     pub fn offset_position(&self) -> [f32; 2] {
@@ -124,6 +128,12 @@ impl Component for Collider2D {
     fn incompatible_components(&self) -> Vec<ComponentType> {
         vec![ComponentType::of::<Transform3D>()]
     }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Collider", |ui| {
+            crate::core::components::ui::component_properties::draw_collider_2d(ui, self, 0);
+        })]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -169,6 +179,10 @@ impl Collider3D {
 
     pub fn shape(&self) -> ColliderShape3D {
         sanitize_shape_3d(self.shape)
+    }
+
+    pub fn set_shape(&mut self, shape: ColliderShape3D) {
+        self.shape = sanitize_shape_3d(shape);
     }
 
     pub fn offset_position(&self) -> [f32; 3] {
@@ -232,6 +246,12 @@ impl Component for Collider3D {
 
     fn incompatible_components(&self) -> Vec<ComponentType> {
         vec![ComponentType::of::<Transform2D>()]
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Collider", |ui| {
+            crate::core::components::ui::component_properties::draw_collider_3d(ui, self, 0);
+        })]
     }
 }
 
@@ -312,6 +332,12 @@ impl Component for RigidBody2D {
             ComponentType::of::<RigidBody3D>(),
             ComponentType::of::<StaticBody3D>(),
         ]
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Physics", |ui| {
+            crate::core::components::ui::component_properties::draw_rigid_body_2d(ui, self);
+        })]
     }
 }
 
@@ -418,6 +444,12 @@ impl Component for RigidBody3D {
             ComponentType::of::<RigidBody2D>(),
             ComponentType::of::<StaticBody2D>(),
         ]
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Physics", |ui| {
+            crate::core::components::ui::component_properties::draw_rigid_body_3d(ui, self);
+        })]
     }
 }
 

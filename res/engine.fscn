@@ -251,24 +251,6 @@
             ],
             components: [
                 {
-                    "engine.ui_layout": (
-                        position: (
-                            x: (scale: 0.0, offset: 0.0),
-                            y: (scale: 0.0, offset: 0.0),
-                        ),
-                        size: (
-                            x: (scale: 1.0, offset: 0.0),
-                            y: (scale: 1.0, offset: 0.0),
-                        ),
-                        anchor_point: None,
-                        z_index: 0,
-                        visible: true,
-                    ),
-                },
-                {
-                    "engine.ui_viewport": (),
-                },
-                {
                     "engine.viewport": (),
                 },
             ],

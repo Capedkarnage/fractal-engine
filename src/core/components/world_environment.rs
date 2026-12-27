@@ -3,7 +3,7 @@ use std::any::Any;
 use cgmath::Vector3;
 use serde::{Deserialize, Serialize};
 
-use crate::core::scene::Component;
+use crate::core::scene::{Component, ComponentField};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ToneMapping {
@@ -150,5 +150,11 @@ impl Component for WorldEnvironment {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom("Environment", |ui| {
+            crate::core::components::ui::component_properties::draw_world_environment(ui, self, 0);
+        })]
     }
 }

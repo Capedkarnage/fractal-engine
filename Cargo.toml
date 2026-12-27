@@ -4,15 +4,21 @@ version = "0.1.0"
 edition = "2024"
 build = "src/build.rs"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 typetag = "0.2"
 tobj = { version = "3.2", default-features = false, features = ["async"]}
 
-wgpu = "31.0.1"
+wgpu = "30.0.0"
 anyhow = "1.0"
 winit = { version = "0.30", features = ["android-native-activity"] }
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-winit = { version = "0.38.1", default-features = false }
+egui-wgpu = { version = "0.38.1", default-features = false }
 env_logger = "0.10"
 log = "0.4"
 pollster = "0.3"
@@ -21,17 +27,18 @@ cgmath = { version = "0.18", features = ["serde"] }
 slotmap = "1.1.1"
 rapier2d = "0.36.1"
 rapier3d = "0.36.1"
-fontdue = "0.9"
 
 [dependencies.image]
 version = "0.24"
 default-features = false
 features = ["png", "jpeg"]
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = "0.8"
+
 [build-dependencies]
 anyhow = "1.0"
 fs_extra = "1.2"
-glob = "0.3"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 reqwest = { version = "0.11" }

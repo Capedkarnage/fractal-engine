@@ -8,7 +8,7 @@ use crate::core::{
     input::Input,
     physics::{PhysicsWorld2D, PhysicsWorld3D},
     render::{AntiAliasing, FpsStats},
-    scene::{Component, Object, Scene},
+    scene::{Component, ComponentType, Object, Scene},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +20,13 @@ pub enum SimulationState {
     Paused,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    Wireframe,
+    ColliderView,
+    WireframeOverlay,
+}
+
 /// Commands for scene editing that the engine applies between game and scene updates.
 pub enum EditorCommand {
     /// Persist the scene while omitting editor-only objects by name.
@@ -27,13 +34,21 @@ pub enum EditorCommand {
         path: PathBuf,
         excluded_objects: Vec<String>,
     },
-    /// Load a filesystem scene and reattach the supplied editor UI roots.
+    /// Persist the game scene while omitting the supplied editor-only roots.
+    SaveSceneExcludingRoots {
+        path: PathBuf,
+        excluded_roots: Vec<Object>,
+    },
+    /// Load a filesystem scene and reattach the supplied editor objects.
     LoadScene {
         path: PathBuf,
         preserved_roots: Vec<Object>,
     },
-    /// Add a hierarchy node without adding any components.
-    CreateChild { parent: Object, name: String },
+    /// Restore a serialized scene snapshot and reattach editor-only roots.
+    RestoreScene {
+        serialized: String,
+        preserved_roots: Vec<Object>,
+    },
     /// Create an empty, cube, or sphere node at a parent-relative position.
     CreateObject {
         parent: Object,
@@ -41,15 +56,42 @@ pub enum EditorCommand {
         kind: EditorObjectKind,
         position: Vector3<f32>,
     },
+    /// Create an empty object at the scene root.
+    CreateRootObject { name: String },
     /// Add a unit cube with a transform and mesh to the hierarchy.
     CreateCube { parent: Object, name: String },
     /// Detach an object and its descendants from the scene.
     DestroyObject(Object),
+    /// Change an object's name.
+    RenameObject { object: Object, name: String },
     /// Attach a concrete component to an object.
     AddComponent {
         object: Object,
         name: String,
         component: Box<dyn Component>,
+    },
+    /// Remove a component from an object.
+    RemoveComponent {
+        object: Object,
+        component_type: ComponentType,
+    },
+    /// Load a model asset onto an object and prepare its material overrides.
+    LoadMeshAsset { object: Object, asset_path: String },
+    /// Instantiate a prefab asset under an object already in the scene.
+    InstantiatePrefab { parent: Object, prefab_path: String },
+    /// Reparent an object under another object, or to the scene root.
+    ReparentObject {
+        object: Object,
+        new_parent: Option<Object>,
+    },
+    /// Load assets changed by an inspector edit before the next render.
+    PrepareSceneAssets,
+    /// Toggle an editor rendering diagnostic.
+    ToggleRenderMode(RenderMode),
+    /// Update the global chunk size and rebase transforms without moving them in world space.
+    SetChunkSizes {
+        chunk_size_2d: f32,
+        chunk_size_3d: f32,
     },
 }
 
@@ -189,6 +231,14 @@ pub trait Game: 'static {
         _delta: Duration,
         _diagnostics: &FrameDiagnostics,
     ) {
+    }
+
+    /// Draws the game's immediate-mode interface for this frame.
+    fn egui_ui(&mut self, _ui: &mut egui::Ui, _scene: &Scene) {}
+
+    /// Overrides the scene viewport's surface rectangle using egui points.
+    fn egui_viewport_rect(&self) -> Option<egui::Rect> {
+        None
     }
 
     fn fixed_update(

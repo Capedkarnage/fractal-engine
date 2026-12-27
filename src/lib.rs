@@ -1,5 +1,6 @@
 pub mod core;
 pub mod game;
+pub use egui;
 
 use std::{
     sync::Arc,
@@ -14,7 +15,7 @@ use core::{
     physics::{PhysicsWorld2D, PhysicsWorld3D},
     render::Renderer,
     scene::Scene,
-    transform::Transform3D,
+    transform::{Transform2D, Transform3D},
 };
 use winit::dpi::PhysicalSize;
 #[cfg(target_arch = "wasm32")]
@@ -28,8 +29,8 @@ use winit::{
 };
 
 pub use game::{
-    EditorCommand, EditorObjectKind, FrameDiagnostics, Game, SimulationState, WindowCommand,
-    WindowMode, WindowSettings,
+    EditorCommand, EditorObjectKind, FrameDiagnostics, Game, RenderMode, SimulationState,
+    WindowCommand, WindowMode, WindowSettings,
 };
 
 pub struct Engine;
@@ -73,6 +74,8 @@ pub fn run<G: Game>(game: G) -> Result<()> {
 struct State<G: Game> {
     window: Arc<Window>,
     renderer: Renderer,
+    egui_context: egui::Context,
+    egui_state: egui_winit::State,
     scene: Scene,
     game: G,
     input: Input,
@@ -86,6 +89,16 @@ impl<G: Game> State<G> {
     async fn new(window: Arc<Window>, mut game: G) -> Result<Self> {
         let size = window.inner_size();
         let mut renderer = Renderer::new(window.clone()).await?;
+        let egui_context = egui::Context::default();
+        egui_context.set_visuals(egui::Visuals::dark());
+        let egui_state = egui_winit::State::new(
+            egui_context.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            None,
+        );
         renderer.resize(size.width, size.height);
         renderer.set_anti_aliasing(G::ANTI_ALIASING)?;
         renderer.set_chunk_render_distance(G::CHUNK_RENDER_DISTANCE);
@@ -103,6 +116,8 @@ impl<G: Game> State<G> {
         Ok(Self {
             window,
             renderer,
+            egui_context,
+            egui_state,
             scene,
             game,
             input: Input::default(),
@@ -122,19 +137,6 @@ impl<G: Game> State<G> {
         let delta = self.last_frame.elapsed();
         self.last_frame = Instant::now();
 
-        if self.input.was_key_just_pressed(KeyCode::F1) {
-            self.renderer
-                .set_wireframe_enabled(!self.renderer.wireframe_enabled());
-        }
-        if self.input.was_key_just_pressed(KeyCode::F2) {
-            self.renderer
-                .set_collider_view_enabled(!self.renderer.collider_view_enabled());
-        }
-        if self.input.was_key_just_pressed(KeyCode::F3) {
-            self.renderer
-                .set_wireframe_overlay_enabled(!self.renderer.wireframe_overlay_enabled());
-        }
-
         let diagnostics = FrameDiagnostics {
             fps: self.renderer.fps(),
             fps_stats: self.renderer.take_fps_stats(),
@@ -142,11 +144,18 @@ impl<G: Game> State<G> {
             collider_view_enabled: self.renderer.collider_view_enabled(),
             wireframe_overlay_enabled: self.renderer.wireframe_overlay_enabled(),
         };
-        let window_size = self.window.inner_size();
-        self.scene
-            .update_ui(&self.input, window_size.width, window_size.height);
         self.game
             .update(&self.scene, &self.input, delta, &diagnostics);
+        let egui_input = self.egui_state.take_egui_input(&self.window);
+        let egui_output = {
+            let game = &mut self.game;
+            let scene = &self.scene;
+            self.egui_context
+                .run_ui(egui_input, |ui| game.egui_ui(ui, scene))
+        };
+        self.egui_state
+            .handle_platform_output(&self.window, egui_output.platform_output.clone());
+        let viewport_rect = self.game.egui_viewport_rect();
         self.process_editor_commands();
         self.process_window_commands();
 
@@ -173,7 +182,12 @@ impl<G: Game> State<G> {
         }
 
         self.input.clear_frame_state();
-        self.renderer.render(&self.scene)
+        self.renderer.render_with_egui_and_viewport(
+            &self.scene,
+            &self.egui_context,
+            egui_output,
+            viewport_rect,
+        )
     }
 
     fn process_window_commands(&mut self) {
@@ -213,7 +227,20 @@ impl<G: Game> State<G> {
         let commands = self.game.take_editor_commands();
         let mut scene_changed = false;
         for command in commands {
+            let silent_success = matches!(&command, EditorCommand::PrepareSceneAssets);
             let (message, result, changes_scene) = match command {
+                EditorCommand::PrepareSceneAssets => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let result = pollster::block_on(self.scene.prepare_assets(&self.renderer))
+                        .map_err(|error| error.to_string());
+
+                    #[cfg(target_arch = "wasm32")]
+                    let result: Result<(), String> = Err(
+                        "Preparing editor scene assets is unavailable in the browser".to_owned(),
+                    );
+
+                    ("Scene assets prepared".to_string(), result, false)
+                }
                 EditorCommand::SaveScene {
                     path,
                     excluded_objects,
@@ -221,6 +248,16 @@ impl<G: Game> State<G> {
                     "Scene saved".to_string(),
                     self.scene
                         .save_excluding_objects(path, &excluded_objects)
+                        .map_err(|error| error.to_string()),
+                    false,
+                ),
+                EditorCommand::SaveSceneExcludingRoots {
+                    path,
+                    excluded_roots,
+                } => (
+                    "Scene saved".to_string(),
+                    self.scene
+                        .save_excluding_roots(path, &excluded_roots)
                         .map_err(|error| error.to_string()),
                     false,
                 ),
@@ -235,7 +272,7 @@ impl<G: Game> State<G> {
                                 for root in preserved_roots {
                                     if !self.scene.add_root(root) {
                                         anyhow::bail!(
-                                            "Could not restore a preserved editor UI root"
+                                            "Could not restore a preserved editor object"
                                         );
                                     }
                                 }
@@ -256,10 +293,30 @@ impl<G: Game> State<G> {
                     }
                     ("Scene loaded".to_string(), result, true)
                 }
-                EditorCommand::CreateChild { mut parent, name } => {
-                    let object = parent.create_object(name);
-                    self.game.editor_object_created(&object);
-                    ("Object added".to_string(), Ok(()), true)
+                EditorCommand::RestoreScene {
+                    serialized,
+                    preserved_roots,
+                } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let result = pollster::block_on(self.scene.restore_from_ron(
+                        &serialized,
+                        &self.renderer,
+                        preserved_roots,
+                    ))
+                    .map_err(|error| error.to_string());
+
+                    #[cfg(target_arch = "wasm32")]
+                    let result: Result<(), String> = Err(
+                        "Restoring editor scene snapshots is unavailable in the browser"
+                            .to_string(),
+                    );
+
+                    if result.is_ok() {
+                        self.physics_2d = PhysicsWorld2D::new();
+                        self.physics_3d = PhysicsWorld3D::new();
+                        self.fixed_accumulator = Duration::ZERO;
+                    }
+                    ("Scene restored".to_string(), result, true)
                 }
                 EditorCommand::CreateObject {
                     mut parent,
@@ -268,20 +325,28 @@ impl<G: Game> State<G> {
                     position,
                 } => {
                     let object = parent.create_object(name);
-                    let mut transform = Transform3D::new();
-                    transform.override_position(position);
-                    object.add_component(transform);
                     match kind {
                         EditorObjectKind::Empty => {}
                         EditorObjectKind::Cube => {
+                            let mut transform = Transform3D::new();
+                            transform.override_position(position);
+                            object.add_component(transform);
                             object.add_component(Mesh3D::cube(Vector3::new(1.0, 1.0, 1.0)));
                         }
                         EditorObjectKind::Sphere => {
+                            let mut transform = Transform3D::new();
+                            transform.override_position(position);
+                            object.add_component(transform);
                             object.add_component(Mesh3D::sphere(0.5));
                         }
                     }
                     self.game.editor_object_created(&object);
                     ("Object created".to_string(), Ok(()), true)
+                }
+                EditorCommand::CreateRootObject { name } => {
+                    let object = self.scene.create_object(name);
+                    self.game.editor_object_created(&object);
+                    ("Root object created".to_string(), Ok(()), true)
                 }
                 EditorCommand::CreateCube { mut parent, name } => {
                     let cube = parent.create_object(name);
@@ -294,6 +359,18 @@ impl<G: Game> State<G> {
                     self.scene.destroy_object(&object);
                     ("Object removed".to_string(), Ok(()), true)
                 }
+                EditorCommand::RenameObject { object, name } => {
+                    if name.trim().is_empty() {
+                        (
+                            "Object renamed".to_string(),
+                            Err("Object name cannot be empty".to_owned()),
+                            true,
+                        )
+                    } else {
+                        object.set_name(name);
+                        ("Object renamed".to_string(), Ok(()), true)
+                    }
+                }
                 EditorCommand::AddComponent {
                     object,
                     name,
@@ -302,6 +379,82 @@ impl<G: Game> State<G> {
                     let status = object.add_boxed_component(component);
                     (format!("{name}: {status}"), Ok(()), true)
                 }
+                EditorCommand::RemoveComponent {
+                    object,
+                    component_type,
+                } => {
+                    let name = component_type.name();
+                    let result = if object.remove_component_type(component_type) {
+                        Ok(())
+                    } else {
+                        Err(format!("Object does not have component {name}"))
+                    };
+                    (format!("Removed component {name}"), result, true)
+                }
+                EditorCommand::LoadMeshAsset { object, asset_path } => {
+                    let result = self.load_mesh_asset(&object, asset_path);
+                    ("Mesh loaded".to_string(), result, true)
+                }
+                EditorCommand::InstantiatePrefab {
+                    mut parent,
+                    prefab_path,
+                } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let result = pollster::block_on(self.scene.instantiate_prefab(
+                        &mut parent,
+                        prefab_path,
+                        &self.renderer,
+                    ))
+                    .map(|instance| self.game.editor_object_created(&instance))
+                    .map_err(|error| error.to_string());
+
+                    #[cfg(target_arch = "wasm32")]
+                    let result: Result<(), String> = Err(
+                        "Instantiating local prefab assets is unavailable in the browser"
+                            .to_owned(),
+                    );
+
+                    ("Prefab instantiated".to_string(), result, true)
+                }
+                EditorCommand::ReparentObject { object, new_parent } => {
+                    let result = if self.scene.reparent_object(&object, new_parent.as_ref()) {
+                        Ok(())
+                    } else {
+                        Err("The object cannot be moved to that location".to_owned())
+                    };
+                    ("Object reparented".to_string(), result, true)
+                }
+                EditorCommand::ToggleRenderMode(mode) => {
+                    match mode {
+                        RenderMode::Wireframe => self
+                            .renderer
+                            .set_wireframe_enabled(!self.renderer.wireframe_enabled()),
+                        RenderMode::ColliderView => self
+                            .renderer
+                            .set_collider_view_enabled(!self.renderer.collider_view_enabled()),
+                        RenderMode::WireframeOverlay => {
+                            self.renderer.set_wireframe_overlay_enabled(
+                                !self.renderer.wireframe_overlay_enabled(),
+                            )
+                        }
+                    }
+                    ("Render mode updated".to_string(), Ok(()), false)
+                }
+                EditorCommand::SetChunkSizes {
+                    chunk_size_2d,
+                    chunk_size_3d,
+                } => {
+                    core::transform::set_chunk_sizes(chunk_size_2d, chunk_size_3d);
+                    for object in self.scene.descendants() {
+                        if let Some(mut transform) = object.get_component_mut::<Transform2D>() {
+                            transform.set_chunk_size(chunk_size_2d);
+                        }
+                        if let Some(mut transform) = object.get_component_mut::<Transform3D>() {
+                            transform.set_chunk_size(chunk_size_3d);
+                        }
+                    }
+                    ("Game settings updated".to_string(), Ok(()), true)
+                }
             };
             if changes_scene && result.is_ok() {
                 scene_changed = true;
@@ -309,10 +462,78 @@ impl<G: Game> State<G> {
             if let Err(error) = &result {
                 log::error!("{message}: {error}");
             }
-            self.game.editor_command_result(&message, result);
+            if !silent_success || result.is_err() {
+                self.game.editor_command_result(&message, result);
+            }
         }
         if scene_changed {
             self.game.scene_changed(&self.scene);
+        }
+    }
+
+    fn load_mesh_asset(
+        &mut self,
+        object: &crate::core::scene::Object,
+        asset_path: String,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (object, asset_path);
+            return Err(
+                "Loading meshes from the local filesystem is unavailable in the browser".to_owned(),
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self
+                .scene
+                .descendants()
+                .any(|candidate| candidate.is_same_object(object))
+            {
+                return Err("The target object is not in the active scene".to_owned());
+            }
+
+            let mesh_template = Mesh3D::from_asset(asset_path.clone());
+            if !object.is_component_compatible(&mesh_template) {
+                return Err(
+                    "The target object has components incompatible with a 3D mesh".to_owned(),
+                );
+            }
+            let needs_transform = object.get_component::<Transform3D>().is_none();
+            if needs_transform && !object.is_component_compatible(&Transform3D::new()) {
+                return Err("The target object cannot accept a 3D transform".to_owned());
+            }
+
+            let model = pollster::block_on(self.renderer.load_model(&asset_path))
+                .map_err(|error| format!("Could not load mesh '{asset_path}': {error}"))?;
+            let materials = object
+                .get_component::<Mesh3D>()
+                .map(|mesh| {
+                    mesh.material_slots()
+                        .iter()
+                        .flatten()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for material in materials {
+                pollster::block_on(self.renderer.load_material_asset(&material))
+                    .map_err(|error| format!("Could not load mesh material: {error}"))?;
+            }
+
+            if needs_transform {
+                object.add_component(Transform3D::new());
+            }
+            if let Some(mut mesh) = object.get_component_mut::<Mesh3D>() {
+                mesh.set_model_path(Some(asset_path));
+                mesh.set_model(model);
+            } else {
+                let mut mesh = Mesh3D::from_asset(asset_path);
+                mesh.set_model(model);
+                object.add_component(mesh);
+            }
+            Ok(())
         }
     }
 }
@@ -479,7 +700,10 @@ impl<G: Game> ApplicationHandler<EngineEvent<G>> for App<G> {
         let Some(state) = &mut self.state else {
             return;
         };
-        state.input.process_window_event(&event);
+        let egui_response = state.egui_state.on_window_event(&state.window, &event);
+        if !egui_response.consumed {
+            state.input.process_window_event(&event);
+        }
         if state.input.was_key_just_pressed(KeyCode::Escape) {
             event_loop.exit();
             return;

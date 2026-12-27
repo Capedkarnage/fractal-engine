@@ -1,0 +1,285 @@
+(
+    children: [
+        (
+            name: "Viewport",
+            children: [
+                (
+                    name: "Sun",
+                    children: [],
+                    components: [
+                        {
+                            "engine.light": (
+                                light_type: Directional,
+                                color: (
+                                    x: 1.0,
+                                    y: 1.0,
+                                    z: 1.0,
+                                ),
+                                intensity: 1.0,
+                            ),
+                        },
+                        {
+                            "engine.transform3d": (
+                                chunk: (
+                                    x: 0,
+                                    y: 0,
+                                    z: 0,
+                                ),
+                                chunk_size: 0.0,
+                                position: (
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 0.0,
+                                ),
+                                rotation: (
+                                    v: (
+                                        x: -0.38268346,
+                                        y: 0.0,
+                                        z: 0.0,
+                                    ),
+                                    s: 0.9238795,
+                                ),
+                                scale: (
+                                    x: 1.0,
+                                    y: 1.0,
+                                    z: 1.0,
+                                ),
+                            ),
+                        },
+                    ],
+                ),
+                (
+                    name: "Camera",
+                    children: [],
+                    components: [
+                        {
+                            "engine.transform3d": (
+                                chunk: (
+                                    x: 0,
+                                    y: 0,
+                                    z: 0,
+                                ),
+                                chunk_size: 0.0,
+                                position: (
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 10.0,
+                                ),
+                                rotation: (
+                                    v: (
+                                        x: -0.1305262,
+                                        y: 0.0,
+                                        z: 0.0,
+                                    ),
+                                    s: 0.9914449,
+                                ),
+                                scale: (
+                                    x: 1.0,
+                                    y: 1.0,
+                                    z: 1.0,
+                                ),
+                            ),
+                        },
+                        {
+                            "engine.camera": (
+                                mode: ThreeD,
+                                active: true,
+                                fov_y_degrees: 45.0,
+                                orthographic_size: 10.0,
+                                aspect_ratio: 1.7777778,
+                                near: 0.1,
+                                far: 1000.0,
+                            ),
+                        },
+                    ],
+                ),
+                (
+                    name: "World Environment",
+                    children: [],
+                    components: [
+                        {
+                            "engine.world_environment": (
+                                background_color: (
+                                    x: 0.1,
+                                    y: 0.2,
+                                    z: 0.3,
+                                ),
+                                ambient_color: (
+                                    x: 1.0,
+                                    y: 1.0,
+                                    z: 1.0,
+                                ),
+                                ambient_energy: 0.1,
+                                fog: None,
+                                tone_mapping: Linear,
+                                exposure: 0.0,
+                                brightness: 1.0,
+                                contrast: 1.0,
+                                saturation: 1.0,
+                            ),
+                        },
+                    ],
+                ),
+                (
+                    name: "Cube",
+                    children: [],
+                    components: [
+                        {
+                            "engine.transform3d": (
+                                chunk: (
+                                    x: 0,
+                                    y: 0,
+                                    z: 0,
+                                ),
+                                chunk_size: 0.0,
+                                position: (
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 0.0,
+                                ),
+                                rotation: (
+                                    v: (
+                                        x: 0.0,
+                                        y: 0.0,
+                                        z: 0.0,
+                                    ),
+                                    s: 1.0,
+                                ),
+                                scale: (
+                                    x: 1.0,
+                                    y: 1.0,
+                                    z: 1.0,
+                                ),
+                            ),
+                        },
+                        {
+                            "engine.mesh3d": (
+                                model_path: None,
+                                primitive: Some((
+                                    kind: Cube,
+                                    dimensions: (1065353216, 1065353216, 1065353216),
+                                )),
+                                materials: [
+                                    Some((
+                                        name: "Default Material",
+                                        shader: standard_pbr,
+                                        shader_params: {},
+                                        base_color: (1.0, 1.0, 1.0, 1.0),
+                                        outline_color: (1.0, 0.56, 0.12, 1.0),
+                                        base_color_texture: None,
+                                        normal_texture: None,
+                                        metallic_roughness_texture: None,
+                                        metallic: 0.0,
+                                        roughness: 0.5,
+                                        cull_mode: back,
+                                        blend_mode: opaque,
+                                        depth_test_enabled: true,
+                                        depth_write_enabled: true,
+                                        wireframe: false,
+                                    )),
+                                ],
+                            ),
+                        },
+                        {
+                            "engine.rigidbody3d": (
+                                linear_velocity: (0.0, 0.0, 0.0),
+                                angular_velocity: (0.0, 0.0, 0.0),
+                                gravity_scale: 1.0,
+                                mass: 1.0,
+                            ),
+                        },
+                        {
+                            "engine.collider3d": (
+                                shape: Cuboid(
+                                    half_extents: (0.5, 0.5, 0.5),
+                                ),
+                                offset_position: (0.0, 0.0, 0.0),
+                                offset_rotation: (0.0, 0.0, 0.0),
+                                friction: 0.5,
+                                restitution: 0.0,
+                            ),
+                        },
+                    ],
+                ),
+                (
+                    name: "Floor",
+                    children: [],
+                    components: [
+                        {
+                            "engine.transform3d": (
+                                chunk: (
+                                    x: 0,
+                                    y: 0,
+                                    z: 0,
+                                ),
+                                chunk_size: 0.0,
+                                position: (
+                                    x: 0.0,
+                                    y: -5.0,
+                                    z: 0.0,
+                                ),
+                                rotation: (
+                                    v: (
+                                        x: 0.0,
+                                        y: 0.0,
+                                        z: 0.0,
+                                    ),
+                                    s: 1.0,
+                                ),
+                                scale: (
+                                    x: 1.0,
+                                    y: 1.0,
+                                    z: 1.0,
+                                ),
+                            ),
+                        },
+                        {
+                            "engine.collider3d": (
+                                shape: Cuboid(
+                                    half_extents: (5.0, 0.05, 5.0),
+                                ),
+                                offset_position: (0.0, -0.05, 0.0),
+                                offset_rotation: (0.0, 0.0, 0.0),
+                                friction: 0.5,
+                                restitution: 0.0,
+                            ),
+                        },
+                        {
+                            "engine.mesh3d": (
+                                model_path: None,
+                                primitive: Some((
+                                    kind: Plane,
+                                    dimensions: (1092616192, 1065353216, 1092616192),
+                                )),
+                                materials: [
+                                    Some((
+                                        name: "Base",
+                                        shader: standard_pbr,
+                                        shader_params: {},
+                                        base_color: (0.1, 0.1, 0.1, 1.0),
+                                        outline_color: (1.0, 0.0, 0.12, 1.0),
+                                        base_color_texture: None,
+                                        normal_texture: None,
+                                        metallic_roughness_texture: None,
+                                        metallic: 0.0,
+                                        roughness: 0.5,
+                                        cull_mode: disabled,
+                                        blend_mode: opaque,
+                                        depth_test_enabled: true,
+                                        depth_write_enabled: true,
+                                        wireframe: false,
+                                    )),
+                                ],
+                            ),
+                        },
+                    ],
+                ),
+            ],
+            components: [
+                {
+                    "engine.viewport": (),
+                },
+            ],
+        ),
+    ],
+)

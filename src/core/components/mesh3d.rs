@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::{
     components::material::Material,
     render::Model,
-    scene::{Component, ComponentType},
+    scene::{Component, ComponentField, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -150,8 +150,20 @@ impl Mesh3D {
         self.primitive
     }
 
+    pub fn set_primitive_shape(&mut self, primitive: Option<PrimitiveShape>) {
+        self.model = None;
+        self.model_path = None;
+        self.primitive = primitive;
+    }
+
     pub fn model_path(&self) -> Option<&str> {
         self.model_path.as_deref()
+    }
+
+    pub fn set_model_path(&mut self, path: Option<String>) {
+        self.model = None;
+        self.primitive = None;
+        self.model_path = path;
     }
 
     pub fn material_slots(&self) -> &[Option<Material>] {
@@ -160,6 +172,10 @@ impl Mesh3D {
 
     pub fn material(&self, slot: usize) -> Option<&Material> {
         self.materials.get(slot).and_then(Option::as_ref)
+    }
+
+    pub fn material_mut(&mut self, slot: usize) -> Option<&mut Material> {
+        self.materials.get_mut(slot).and_then(Option::as_mut)
     }
 
     /// Overrides the material slot at `slot` in this mesh's model.
@@ -195,5 +211,11 @@ impl Component for Mesh3D {
 
     fn incompatible_components(&self) -> Vec<ComponentType> {
         vec![ComponentType::of::<Transform2D>()]
+    }
+
+    fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
+        vec![ComponentField::custom_with_change("Mesh", |ui| {
+            crate::core::components::ui::component_properties::draw_mesh(ui, self, 0)
+        })]
     }
 }

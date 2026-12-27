@@ -487,7 +487,7 @@ mod tests {
         let mut parent_transform = Transform2D::new();
         parent_transform.override_position(cgmath::Vector2::new(0.0, 3.0));
         parent.add_component(parent_transform);
-        let ball = parent.create_child("ball");
+        let ball = parent.create_object("ball");
         let mut transform = Transform2D::new();
         transform.override_position(cgmath::Vector2::new(0.0, 2.0));
         ball.add_component(transform);
