@@ -1,11 +1,22 @@
-use std::collections::HashSet;
-
-use cgmath::Vector2;
-use winit::{
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    keyboard::{KeyCode, ModifiersState, PhysicalKey},
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
 };
 
+use cgmath::Vector2;
+pub use winit::event::MouseButton;
+pub use winit::keyboard::KeyCode;
+use winit::{
+    event::{ElementState, MouseScrollDelta, WindowEvent},
+    keyboard::{ModifiersState, PhysicalKey},
+};
+
+thread_local! {
+    static CURRENT_INPUT: RefCell<Option<Input>> = const { RefCell::new(None) };
+    static CURSOR_LOCK_REQUEST: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[derive(Clone)]
 pub struct Input {
     pressed_keys: HashSet<KeyCode>,
     just_pressed_keys: HashSet<KeyCode>,
@@ -17,6 +28,7 @@ pub struct Input {
     cursor_delta: Vector2<f32>,
     scroll_delta: Vector2<f32>,
     modifiers: ModifiersState,
+    cursor_locked: bool,
 }
 
 impl Default for Input {
@@ -32,11 +44,30 @@ impl Default for Input {
             cursor_delta: Vector2::new(0.0, 0.0),
             scroll_delta: Vector2::new(0.0, 0.0),
             modifiers: ModifiersState::empty(),
+            cursor_locked: false,
         }
     }
 }
 
 impl Input {
+    /// Returns the current input snapshot during component updates.
+    pub fn current() -> Option<Self> {
+        CURRENT_INPUT.with(|input| input.borrow().clone())
+    }
+
+    /// Requests cursor capture or release during a component update.
+    pub fn set_cursor_locked(locked: bool) -> Result<(), &'static str> {
+        if CURRENT_INPUT.with(|input| input.borrow().is_none()) {
+            return Err("Cursor capture can only be requested during a component update");
+        }
+        CURSOR_LOCK_REQUEST.with(|request| request.set(Some(locked)));
+        Ok(())
+    }
+
+    pub fn cursor_locked(&self) -> bool {
+        self.cursor_locked
+    }
+
     pub fn is_key_pressed(&self, key: KeyCode) -> bool {
         self.pressed_keys.contains(&key)
     }
@@ -89,7 +120,9 @@ impl Input {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let position = Vector2::new(position.x, position.y);
-                if let Some(previous) = self.cursor_position {
+                if !self.cursor_locked
+                    && let Some(previous) = self.cursor_position
+                {
                     self.cursor_delta += Vector2::new(
                         (position.x - previous.x) as f32,
                         (position.y - previous.y) as f32,
@@ -121,6 +154,18 @@ impl Input {
         self.just_released_mouse_buttons.clear();
         self.cursor_delta = Vector2::new(0.0, 0.0);
         self.scroll_delta = Vector2::new(0.0, 0.0);
+    }
+
+    pub(crate) fn set_cursor_capture(&mut self, locked: bool) {
+        self.cursor_locked = locked;
+        self.cursor_position = None;
+        self.cursor_delta = Vector2::new(0.0, 0.0);
+    }
+
+    pub(crate) fn process_raw_mouse_motion(&mut self, delta: (f64, f64)) {
+        if self.cursor_locked {
+            self.cursor_delta += Vector2::new(delta.0 as f32, delta.1 as f32);
+        }
     }
 
     fn set_key_state(&mut self, key: KeyCode, state: ElementState) {
@@ -161,6 +206,22 @@ impl Input {
     }
 }
 
+pub(crate) fn take_cursor_lock_request() -> Option<bool> {
+    CURSOR_LOCK_REQUEST.with(Cell::take)
+}
+
+pub(crate) fn with_current_input<R>(input: &Input, update: impl FnOnce() -> R) -> R {
+    struct RestoreInput(Option<Input>);
+    impl Drop for RestoreInput {
+        fn drop(&mut self) {
+            CURRENT_INPUT.with(|input| *input.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = CURRENT_INPUT.with(|current| current.replace(Some(input.clone())));
+    let _restore = RestoreInput(previous);
+    update()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +242,37 @@ mod tests {
         input.set_key_state(KeyCode::KeyW, ElementState::Released);
         assert!(!input.is_key_pressed(KeyCode::KeyW));
         assert!(input.was_key_just_released(KeyCode::KeyW));
+    }
+
+    #[test]
+    fn current_input_is_scoped_and_restored_after_nested_updates() {
+        let mut outer = Input::default();
+        outer.set_key_state(KeyCode::KeyW, ElementState::Pressed);
+        let inner = Input::default();
+        assert!(Input::current().is_none());
+        with_current_input(&outer, || {
+            assert!(Input::current().unwrap().is_key_pressed(KeyCode::KeyW));
+            with_current_input(&inner, || {
+                assert!(!Input::current().unwrap().is_key_pressed(KeyCode::KeyW));
+            });
+            assert!(Input::current().unwrap().is_key_pressed(KeyCode::KeyW));
+        });
+        assert!(Input::current().is_none());
+    }
+
+    #[test]
+    fn cursor_requests_are_scoped_and_raw_motion_requires_capture() {
+        assert!(Input::set_cursor_locked(true).is_err());
+        let mut input = Input::default();
+        with_current_input(&input, || Input::set_cursor_locked(true).unwrap());
+        assert_eq!(take_cursor_lock_request(), Some(true));
+        assert_eq!(take_cursor_lock_request(), None);
+        input.process_raw_mouse_motion((7.0, -3.0));
+        assert_eq!(input.cursor_delta(), Vector2::new(0.0, 0.0));
+        input.set_cursor_capture(true);
+        input.process_raw_mouse_motion((7.0, -3.0));
+        assert_eq!(input.cursor_delta(), Vector2::new(7.0, -3.0));
+        input.set_cursor_capture(false);
+        assert_eq!(input.cursor_delta(), Vector2::new(0.0, 0.0));
     }
 }

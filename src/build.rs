@@ -16,9 +16,15 @@ fn collect_resource_paths(directory: &Path, scripts: &mut Vec<PathBuf>) -> Resul
 
     for path in entries {
         println!("cargo:rerun-if-changed={}", path.display());
-        if path.is_dir() {
+        let file_type = fs::symlink_metadata(&path)?.file_type();
+        ensure!(
+            !file_type.is_symlink(),
+            "Symbolic links are not supported in project resources: {}",
+            path.display()
+        );
+        if file_type.is_dir() {
             collect_resource_paths(&path, scripts)?;
-        } else if path.is_file()
+        } else if file_type.is_file()
             && path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
@@ -30,9 +36,39 @@ fn collect_resource_paths(directory: &Path, scripts: &mut Vec<PathBuf>) -> Resul
 }
 
 fn main() -> Result<()> {
-    let resource_dir = Path::new("res");
+    if env::var("CARGO_PKG_NAME")? == "engine" {
+        // Script edits must not rebuild the shared engine while the editor is running.
+        println!("cargo:rerun-if-changed=src/build.rs");
+        match env::var("CARGO_CFG_TARGET_OS")?.as_str() {
+            "linux" => {
+                println!("cargo:rustc-link-arg-bin=engine=-Wl,-rpath,$ORIGIN");
+                println!("cargo:rustc-link-arg-bin=fractal-game=-Wl,-rpath,$ORIGIN");
+            }
+            "macos" => {
+                println!("cargo:rustc-link-arg-bin=engine=-Wl,-rpath,@loader_path");
+                println!("cargo:rustc-link-arg-bin=fractal-game=-Wl,-rpath,@loader_path");
+            }
+            _ => {}
+        }
+        let out_dir = env::var("OUT_DIR")?;
+        let mut copy_options = CopyOptions::new();
+        copy_options.overwrite = true;
+        copy_items(&["res/"], out_dir, &copy_options)?;
+        return Ok(());
+    }
+
+    println!("cargo:rerun-if-env-changed=FRACTAL_PROJECT_DIR");
+    let project_root = if let Some(path) = env::var_os("FRACTAL_PROJECT_DIR") {
+        PathBuf::from(path)
+    } else {
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR")?)
+            .parent()
+            .context("Script library must be inside the engine directory")?
+            .to_path_buf()
+    };
+    let resource_dir = project_root.join("res");
     let mut script_paths = Vec::new();
-    collect_resource_paths(resource_dir, &mut script_paths)?;
+    collect_resource_paths(&resource_dir, &mut script_paths)?;
     script_paths.sort();
 
     let mut generated = String::from("pub mod user_scripts {\n");
@@ -40,7 +76,7 @@ fn main() -> Result<()> {
     let mut unique_module_names = HashSet::new();
     for path in script_paths {
         let relative_path = path
-            .strip_prefix(resource_dir)
+            .strip_prefix(&resource_dir)
             .context("Rust script path must be under res")?;
         let module_path = relative_path.with_extension("");
         let module_path = module_path
@@ -65,10 +101,7 @@ fn main() -> Result<()> {
         );
         generated.push_str(&format!(
             "    #[path = {:?}]\n    pub mod {module_name};\n",
-            PathBuf::from(env::var("CARGO_MANIFEST_DIR")?)
-                .join(path)
-                .display()
-                .to_string()
+            path.display().to_string()
         ));
         scripts.push((
             module_name,
@@ -80,7 +113,7 @@ fn main() -> Result<()> {
         r#"
     use crate::core::components::script_runtime::{
         ScriptComponentHandle, ScriptComponentResult, ScriptDescriptor,
-        ScriptEditorFieldCallback, ScriptHostApi, ScriptRuntimeApi, ScriptComponentTypeCallback,
+        ScriptEditorFieldCallback, ScriptRuntimeApi, ScriptComponentTypeCallback,
         SCRIPT_RUNTIME_ABI_VERSION,
     };
     use std::{ffi::c_void, slice, time::Duration};
@@ -128,14 +161,14 @@ fn main() -> Result<()> {
 
     unsafe extern "C" fn runtime_serialize_component(
         index: usize,
-        component: ScriptComponentHandle,
+        _component: ScriptComponentHandle,
     ) -> crate::core::components::script_runtime::ScriptBufferResult {
         match index {
 "#,
     );
     for (index, (module_name, _)) in scripts.iter().enumerate() {
         generated.push_str(&format!(
-            "            {index} => crate::core::components::script_runtime::script_buffer_result({module_name}::serialize_runtime_component(component)),\n"
+            "            {index} => crate::core::components::script_runtime::script_buffer_result({module_name}::serialize_runtime_component(_component)),\n"
         ));
     }
     generated.push_str(
@@ -155,13 +188,13 @@ fn main() -> Result<()> {
                 Err("Serialized script data is null.".to_owned()),
             );
         }
-        let bytes = unsafe { slice::from_raw_parts(bytes, length) };
+        let _bytes = unsafe { slice::from_raw_parts(bytes, length) };
         match index {
 "#,
     );
     for (index, (module_name, _)) in scripts.iter().enumerate() {
         generated.push_str(&format!(
-            "            {index} => crate::core::components::script_runtime::script_component_result({module_name}::deserialize_runtime_component(bytes)),\n"
+            "            {index} => crate::core::components::script_runtime::script_component_result({module_name}::deserialize_runtime_component(_bytes)),\n"
         ));
     }
     generated.push_str(
@@ -174,57 +207,57 @@ fn main() -> Result<()> {
     unsafe extern "C" fn runtime_start(
         _: usize,
         handle: ScriptComponentHandle,
-        api: *const ScriptHostApi,
-        host_context: *mut c_void,
+        object: *const crate::core::scene::Object,
     ) {
-        let (Some(component), Some(api)) = (
+        let (Some(component), Some(object)) = (
             unsafe { handle.component_mut() },
-            unsafe { api.as_ref() },
+            unsafe { object.as_ref() },
         ) else {
             return;
         };
-        let mut context = crate::core::components::script_runtime::script_context(api, host_context);
-        component.start(&mut context);
+        crate::core::components::script_runtime::run_script_lifecycle("start", || {
+            component.start(object);
+        });
     }
 
     unsafe extern "C" fn runtime_update(
         _: usize,
         handle: ScriptComponentHandle,
-        api: *const ScriptHostApi,
-        host_context: *mut c_void,
+        object: *const crate::core::scene::Object,
         delta_seconds: f64,
     ) {
-        let (Some(component), Some(api)) = (
+        let (Some(component), Some(object)) = (
             unsafe { handle.component_mut() },
-            unsafe { api.as_ref() },
+            unsafe { object.as_ref() },
         ) else {
             return;
         };
-        let mut context = crate::core::components::script_runtime::script_context(api, host_context);
-        component.update(
-            &mut context,
-            Duration::from_secs_f64(delta_seconds.max(0.0)),
-        );
+        crate::core::components::script_runtime::run_script_lifecycle("update", || {
+            component.update(
+                object,
+                Duration::from_secs_f64(delta_seconds.max(0.0)),
+            );
+        });
     }
 
     unsafe extern "C" fn runtime_fixed_update(
         _: usize,
         handle: ScriptComponentHandle,
-        api: *const ScriptHostApi,
-        host_context: *mut c_void,
+        object: *const crate::core::scene::Object,
         delta_seconds: f64,
     ) {
-        let (Some(component), Some(api)) = (
+        let (Some(component), Some(object)) = (
             unsafe { handle.component_mut() },
-            unsafe { api.as_ref() },
+            unsafe { object.as_ref() },
         ) else {
             return;
         };
-        let mut context = crate::core::components::script_runtime::script_context(api, host_context);
-        component.fixed_update(
-            &mut context,
-            Duration::from_secs_f64(delta_seconds.max(0.0)),
-        );
+        crate::core::components::script_runtime::run_script_lifecycle("fixed_update", || {
+            component.fixed_update(
+                object,
+                Duration::from_secs_f64(delta_seconds.max(0.0)),
+            );
+        });
     }
 
     unsafe extern "C" fn runtime_draw_fields(
@@ -277,6 +310,7 @@ fn main() -> Result<()> {
 
     static SCRIPT_RUNTIME_API: ScriptRuntimeApi = ScriptRuntimeApi {
         abi_version: SCRIPT_RUNTIME_ABI_VERSION,
+        engine_identity: crate::core::components::script_runtime::engine_identity,
         component_count: "#,
     );
     generated.push_str(&scripts.len().to_string());
@@ -298,7 +332,7 @@ fn main() -> Result<()> {
     };
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn fractal_engine_user_scripts_v1() -> *const ScriptRuntimeApi {
+    pub extern "C" fn fractal_engine_user_scripts_v2() -> *const ScriptRuntimeApi {
         &SCRIPT_RUNTIME_API
     }
 }
@@ -307,9 +341,6 @@ fn main() -> Result<()> {
 
     let out_dir = env::var("OUT_DIR")?;
     fs::write(PathBuf::from(&out_dir).join("user_scripts.rs"), generated)?;
-    let mut copy_options = CopyOptions::new();
-    copy_options.overwrite = true;
-    copy_items(&["res/"], out_dir, &copy_options)?;
 
     Ok(())
 }

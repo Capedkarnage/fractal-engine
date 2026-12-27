@@ -213,6 +213,13 @@ impl Texture {
         sample_count: u32,
         usage: wgpu::TextureUsages,
     ) -> Self {
+        let linear_format = format.remove_srgb_suffix();
+        let view_formats =
+            if format != linear_format && usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+                std::slice::from_ref(&linear_format)
+            } else {
+                &[]
+            };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -225,7 +232,7 @@ impl Texture {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
-            view_formats: &[],
+            view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {

@@ -1,7 +1,8 @@
 use std::{path::PathBuf, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use cgmath::Vector3;
+use serde::{Deserialize, Serialize};
 use winit::dpi::PhysicalSize;
 
 use crate::core::{
@@ -25,6 +26,7 @@ pub enum RenderMode {
     Wireframe,
     ColliderView,
     WireframeOverlay,
+    Gizmos,
 }
 
 /// Commands for scene editing that the engine applies between game and scene updates.
@@ -39,6 +41,8 @@ pub enum EditorCommand {
         path: PathBuf,
         excluded_roots: Vec<Object>,
     },
+    /// Save a scene object and its descendants as a scene asset.
+    SaveObjectScene { path: PathBuf, object: Object },
     /// Load a filesystem scene and reattach the supplied editor objects.
     LoadScene {
         path: PathBuf,
@@ -47,6 +51,13 @@ pub enum EditorCommand {
     /// Restore a serialized scene snapshot and reattach editor-only roots.
     RestoreScene {
         serialized: String,
+        preserved_roots: Vec<Object>,
+    },
+    /// Restore a previously visited editor scene and its original asset context.
+    RestoreSceneAtSource {
+        serialized: String,
+        source_path: Option<PathBuf>,
+        source_is_local: bool,
         preserved_roots: Vec<Object>,
     },
     /// Create an empty, cube, or sphere node at a parent-relative position.
@@ -79,6 +90,8 @@ pub enum EditorCommand {
     LoadMeshAsset { object: Object, asset_path: String },
     /// Instantiate a prefab asset under an object already in the scene.
     InstantiatePrefab { parent: Object, prefab_path: String },
+    /// Replace a linked scene wrapper with its local root objects.
+    MakePrefabLocal { instance: Object },
     /// Reparent an object under another object, or to the scene root.
     ReparentObject {
         object: Object,
@@ -93,6 +106,8 @@ pub enum EditorCommand {
         chunk_size_2d: f32,
         chunk_size_3d: f32,
     },
+    /// Validate, persist, and apply project-wide settings.
+    SetProjectSettings(ProjectSettings),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +118,7 @@ pub enum EditorObjectKind {
     Sphere,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 /// Windowed or borderless-fullscreen display mode.
 pub enum WindowMode {
     #[default]
@@ -111,7 +126,7 @@ pub enum WindowMode {
     Fullscreen,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 /// Physical-pixel window size and display mode.
 pub struct WindowSettings {
     /// Windowed width in physical pixels; retained while fullscreen.
@@ -151,6 +166,131 @@ impl Default for WindowSettings {
     }
 }
 
+/// Scene to open when the project starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartupScene {
+    GameDefault,
+    None,
+    File(String),
+}
+
+/// Persistent settings shared by the editor and game runtime.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    pub startup_scene: StartupScene,
+    pub window: WindowSettings,
+    pub anti_aliasing: AntiAliasing,
+    pub chunk_size_2d: f32,
+    pub chunk_size_3d: f32,
+    pub chunk_render_distance: u32,
+    pub fixed_update_hz: u32,
+    pub gravity_2d: [f32; 2],
+    pub gravity_3d: [f32; 3],
+}
+
+impl ProjectSettings {
+    pub const FILE_NAME: &'static str = "project.fproj";
+
+    pub fn for_game<G: Game>() -> Self {
+        Self {
+            startup_scene: StartupScene::GameDefault,
+            window: G::DEFAULT_WINDOW_SETTINGS,
+            anti_aliasing: G::ANTI_ALIASING,
+            chunk_size_2d: Self::default_chunk_size(G::CHUNK_SIZE_2D),
+            chunk_size_3d: Self::default_chunk_size(G::CHUNK_SIZE_3D),
+            chunk_render_distance: G::CHUNK_RENDER_DISTANCE,
+            fixed_update_hz: G::FIXED_UPDATE_HZ.max(1),
+            gravity_2d: [0.0, -9.81],
+            gravity_3d: [0.0, -9.81, 0.0],
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.window.is_valid() {
+            bail!("Window width and height must be greater than zero");
+        }
+        if [self.chunk_size_2d, self.chunk_size_3d]
+            .iter()
+            .any(|size| !size.is_finite() || *size < 0.0)
+        {
+            bail!("Chunk sizes must be finite and non-negative");
+        }
+        if self.fixed_update_hz == 0 {
+            bail!("Fixed update rate must be greater than zero");
+        }
+        if self
+            .gravity_2d
+            .iter()
+            .chain(&self.gravity_3d)
+            .any(|v| !v.is_finite())
+        {
+            bail!("Gravity values must be finite");
+        }
+        if matches!(&self.startup_scene, StartupScene::File(path) if path.trim().is_empty()) {
+            bail!("Startup scene path cannot be empty");
+        }
+        Ok(())
+    }
+
+    fn default_chunk_size(size: f32) -> f32 {
+        if size.is_finite() && size > 0.0 {
+            size
+        } else {
+            0.0
+        }
+    }
+
+    pub fn load_or_default<G: Game>(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let settings = Self::load_optional(path)?.unwrap_or_else(Self::for_game::<G>);
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Loads and validates settings if the file exists.
+    pub fn load_optional(path: impl AsRef<std::path::Path>) -> Result<Option<Self>> {
+        let path = path.as_ref();
+        let settings = match std::fs::read_to_string(path) {
+            Ok(text) => ron::de::from_str::<Self>(&text)
+                .with_context(|| format!("Cannot parse project settings '{}'", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(path) {
+                    Err(metadata_error)
+                        if metadata_error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(metadata_error) => {
+                        return Err(metadata_error).with_context(|| {
+                            format!("Cannot inspect project settings '{}'", path.display())
+                        });
+                    }
+                    Ok(_) => {
+                        return Err(error).with_context(|| {
+                            format!("Cannot read project settings '{}'", path.display())
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot read project settings '{}'", path.display()));
+            }
+        };
+        settings
+            .validate()
+            .with_context(|| format!("Invalid project settings '{}'", path.display()))?;
+        Ok(Some(settings))
+    }
+
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.validate()?;
+        let path = path.as_ref();
+        let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::new())?;
+        crate::core::file_io::write_atomic(path, text.as_bytes())
+            .with_context(|| format!("Cannot save project settings '{}'", path.display()))
+    }
+}
+
 /// A window configuration requested by the game.
 pub enum WindowCommand {
     SetSettings(WindowSettings),
@@ -163,11 +303,14 @@ pub struct FrameDiagnostics {
     pub wireframe_enabled: bool,
     pub collider_view_enabled: bool,
     pub wireframe_overlay_enabled: bool,
+    pub gizmos_enabled: bool,
 }
 
 /// Game lifecycle hooks. Connectable signals are reserved for runtime events
 /// such as collision notifications.
 pub trait Game: 'static {
+    /// Title of the native game window.
+    const WINDOW_TITLE: &'static str = "Fractal Engine";
     /// Optional default scene resource loaded by the engine before `initialize`.
     const DEFAULT_SCENE_PATH: Option<&'static str> = None;
     /// Anti-aliasing mode selected by the engine during startup.
@@ -184,6 +327,16 @@ pub trait Game: 'static {
     /// Number of fixed updates per second.
     const FIXED_UPDATE_HZ: u32 = 60;
 
+    /// Requests that the host close its window after the current frame.
+    fn should_quit(&self) -> bool {
+        false
+    }
+
+    /// Returns whether a window close request may exit immediately.
+    fn request_close(&mut self) -> bool {
+        true
+    }
+
     /// Returns whether runtime scene and physics updates should currently run.
     fn simulation_state(&self) -> SimulationState {
         SimulationState::Running
@@ -199,6 +352,14 @@ pub trait Game: 'static {
         Vec::new()
     }
 
+    /// Notifies the host when project settings are loaded or successfully applied.
+    fn project_settings_changed(&mut self, _settings: &ProjectSettings) {}
+
+    /// Handles a startup scene load failure. The default aborts startup.
+    fn startup_scene_load_failed(&mut self, error: anyhow::Error) -> Result<()> {
+        Err(error)
+    }
+
     /// Notifies the game after initial setup and each successful editor command that changes the scene.
     fn scene_changed(&mut self, scene: &Scene) {
         self.scene_edited(scene);
@@ -212,6 +373,9 @@ pub trait Game: 'static {
 
     /// Reports an editor command's outcome for display or logging by the game.
     fn editor_command_result(&mut self, _message: &str, _result: Result<(), String>) {}
+
+    /// Notifies the editor immediately after a scene was successfully saved.
+    fn editor_scene_saved(&mut self, _scene: &Scene, _path: &std::path::Path) {}
 
     fn initialize(
         &mut self,
@@ -234,11 +398,8 @@ pub trait Game: 'static {
     }
 
     /// Draws the game's immediate-mode interface for this frame.
-    fn egui_ui(&mut self, _ui: &mut egui::Ui, _scene: &Scene) {}
-
-    /// Overrides the scene viewport's surface rectangle using egui points.
-    fn egui_viewport_rect(&self) -> Option<egui::Rect> {
-        None
+    fn egui_ui(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        scene.egui_ui(ui);
     }
 
     fn fixed_update(
@@ -252,4 +413,68 @@ pub trait Game: 'static {
     }
 
     fn resize(&mut self, _scene: &Scene, _width: u32, _height: u32) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ConfiguredGame;
+
+    impl Game for ConfiguredGame {
+        const ANTI_ALIASING: AntiAliasing = AntiAliasing::Fxaa;
+        const CHUNK_SIZE_2D: f32 = 12.0;
+        const CHUNK_SIZE_3D: f32 = 24.0;
+        const CHUNK_RENDER_DISTANCE: u32 = 3;
+        const FIXED_UPDATE_HZ: u32 = 120;
+        const DEFAULT_WINDOW_SETTINGS: WindowSettings = WindowSettings::fullscreen(800, 600);
+    }
+
+    #[test]
+    fn project_settings_default_to_the_game_configuration() {
+        let settings = ProjectSettings::for_game::<ConfiguredGame>();
+        assert_eq!(settings.startup_scene, StartupScene::GameDefault);
+        assert_eq!(settings.window, WindowSettings::fullscreen(800, 600));
+        assert_eq!(settings.anti_aliasing, AntiAliasing::Fxaa);
+        assert_eq!(
+            (settings.chunk_size_2d, settings.chunk_size_3d),
+            (12.0, 24.0)
+        );
+        assert_eq!(settings.chunk_render_distance, 3);
+        assert_eq!(settings.fixed_update_hz, 120);
+        assert_eq!(settings.gravity_2d, [0.0, -9.81]);
+        assert_eq!(settings.gravity_3d, [0.0, -9.81, 0.0]);
+    }
+
+    #[test]
+    fn project_settings_persist_and_invalid_changes_do_not_overwrite() {
+        let path = std::env::temp_dir().join(format!(
+            "fractal-project-settings-{}-{}.fproj",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut settings = ProjectSettings::for_game::<ConfiguredGame>();
+        settings.startup_scene = StartupScene::File("levels/first.fscn".to_owned());
+        settings.gravity_2d = [1.0, -4.5];
+        settings.gravity_3d = [1.0, -5.0, 2.0];
+        settings.save(&path).unwrap();
+        assert_eq!(
+            ProjectSettings::load_or_default::<ConfiguredGame>(&path).unwrap(),
+            settings
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        settings.fixed_update_hz = 0;
+        assert!(settings.save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        std::fs::write(&path, "invalid settings").unwrap();
+        assert!(ProjectSettings::load_or_default::<ConfiguredGame>(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            ProjectSettings::load_or_default::<ConfiguredGame>(&path).unwrap(),
+            ProjectSettings::for_game::<ConfiguredGame>()
+        );
+    }
 }

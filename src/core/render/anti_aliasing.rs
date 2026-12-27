@@ -1,5 +1,5 @@
 /// Anti-aliasing technique used by the renderer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AntiAliasing {
     /// Render without an anti-aliasing pass.
     #[default]

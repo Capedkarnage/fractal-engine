@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -21,7 +21,10 @@ use crate::core::{
         material::{BlendMode, CullMode, Material as MaterialSettings},
         mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
         sprite2d::Sprite2D,
-        viewport::{Viewport, ViewportScene},
+        ui::{
+            EguiWidget, EguiWidgetKind, ViewportUiFrame, set_viewport_ui_frame, viewport_ui_frame,
+        },
+        viewport::{EditorGizmoViewport, Viewport, ViewportScene},
         world_environment::{ToneMapping, WorldEnvironment},
     },
     physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
@@ -92,6 +95,7 @@ struct PendingUiDraw {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(test)]
 struct UiRectF {
     x: f32,
     y: f32,
@@ -265,14 +269,9 @@ struct ViewportRenderTargets {
     height: u32,
     anti_aliasing: AntiAliasing,
     output: Rc<Texture>,
+    ui_view: wgpu::TextureView,
     intermediate: Option<Texture>,
     depth: Option<Texture>,
-}
-
-struct ViewportImage {
-    texture: Rc<Texture>,
-    uv_min: [f32; 2],
-    uv_max: [f32; 2],
 }
 
 struct ViewportBindings {
@@ -334,6 +333,25 @@ struct DrawItem {
     instance: InstanceRaw,
     material_keys: Vec<Option<String>>,
     sort_position: Vector3<f32>,
+}
+
+#[derive(Clone)]
+struct GizmoModels {
+    perspective: Rc<Model>,
+    orthographic: Rc<Model>,
+    light: Rc<Model>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GizmoKind {
+    PerspectiveCamera,
+    OrthographicCamera,
+    Light,
+}
+
+struct SceneGizmo {
+    kind: GizmoKind,
+    transform: Matrix4<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -491,6 +509,8 @@ pub struct Renderer {
     wireframe_enabled: bool,
     wireframe_overlay_enabled: bool,
     collider_view_enabled: bool,
+    gizmos_enabled: bool,
+    gizmo_models: Option<GizmoModels>,
     chunk_render_distance: u32,
     fxaa_pipeline: wgpu::RenderPipeline,
     fxaa_bind_group_layout: wgpu::BindGroupLayout,
@@ -512,6 +532,9 @@ pub struct Renderer {
     ui_pipeline: wgpu::RenderPipeline,
     egui_renderer: egui_wgpu::Renderer,
     ui_white_texture: Rc<Texture>,
+    viewport_empty_texture: Rc<Texture>,
+    viewport_texture_ids: HashMap<usize, egui::TextureId>,
+    invalid_viewports: HashSet<usize>,
     default_material_texture: Rc<Texture>,
     default_material_normal_texture: Rc<Texture>,
     material_assets: RefCell<HashMap<String, Rc<GpuMaterial>>>,
@@ -701,6 +724,13 @@ impl Renderer {
             Some("2D White Pixel"),
             false,
         )?);
+        let viewport_empty_texture = create_solid_material_texture(
+            &device,
+            &queue,
+            [0, 0, 0, 255],
+            false,
+            "Empty Viewport Texture",
+        )?;
         let default_material_texture = create_solid_material_texture(
             &device,
             &queue,
@@ -934,6 +964,8 @@ impl Renderer {
             wireframe_enabled: false,
             wireframe_overlay_enabled: false,
             collider_view_enabled: false,
+            gizmos_enabled: true,
+            gizmo_models: None,
             chunk_render_distance: 0,
             fxaa_pipeline,
             fxaa_bind_group_layout,
@@ -955,6 +987,9 @@ impl Renderer {
             ui_pipeline,
             egui_renderer,
             ui_white_texture,
+            viewport_empty_texture,
+            viewport_texture_ids: HashMap::new(),
+            invalid_viewports: HashSet::new(),
             default_material_texture,
             default_material_normal_texture,
             material_assets: RefCell::new(HashMap::new()),
@@ -1016,6 +1051,14 @@ impl Renderer {
 
     pub fn set_collider_view_enabled(&mut self, enabled: bool) {
         self.collider_view_enabled = enabled;
+    }
+
+    pub fn gizmos_enabled(&self) -> bool {
+        self.gizmos_enabled
+    }
+
+    pub fn set_gizmos_enabled(&mut self, enabled: bool) {
+        self.gizmos_enabled = enabled;
     }
 
     pub fn set_chunk_render_distance(&mut self, distance: u32) {
@@ -1390,12 +1433,98 @@ impl Renderer {
         }
     }
 
+    /// Prepares the textures used by viewport widgets before drawing the egui frame.
+    pub fn prepare_viewport_ui(&mut self, scene: &Scene, context: &egui::Context) {
+        let scene_wide_id = selected_scene_wide_viewport(scene);
+        let mut active = HashSet::new();
+        let mut invalid = HashSet::new();
+        let mut sources = HashMap::new();
+        for object in scene.descendants() {
+            if !has_active_viewport(&object) {
+                continue;
+            }
+            if object
+                .get_component::<Viewport>()
+                .is_some_and(|viewport| viewport.target().is_none())
+            {
+                continue;
+            }
+            let Some(target) = viewport_display_target(&object) else {
+                if !self.invalid_viewports.contains(&object.identity()) {
+                    log::warn!(
+                        "Viewport '{}' has no valid Egui Widget (Viewport) display target",
+                        object.name()
+                    );
+                }
+                invalid.insert(object.identity());
+                continue;
+            };
+            let scene_wide = object
+                .component_status::<ViewportScene>()
+                .is_some_and(|status| status.is_active());
+            if sources
+                .insert(target.identity(), object.identity())
+                .is_some()
+            {
+                log::error!(
+                    "Multiple viewports target the same Egui viewport widget '{}'",
+                    target.name()
+                );
+            }
+            if scene_wide_id.map_or(!scene_wide, |id| scene_wide && object.identity() == id) {
+                active.insert(target.identity());
+            }
+        }
+        self.invalid_viewports = invalid;
+        self.viewport_texture_ids.retain(|id, texture| {
+            if active.contains(id) {
+                true
+            } else {
+                self.egui_renderer.free_texture(texture);
+                false
+            }
+        });
+        for id in active {
+            let texture = self.viewport_texture_ids.entry(id).or_insert_with(|| {
+                self.egui_renderer.register_native_texture(
+                    &self.device,
+                    &self.viewport_empty_texture.view,
+                    wgpu::FilterMode::Linear,
+                )
+            });
+            self.egui_renderer.update_egui_texture_from_wgpu_texture(
+                &self.device,
+                &self.viewport_empty_texture.view,
+                wgpu::FilterMode::Linear,
+                *texture,
+            );
+        }
+        set_viewport_ui_frame(
+            context,
+            ViewportUiFrame {
+                textures: self.viewport_texture_ids.clone(),
+                rects: HashMap::new(),
+                sources,
+                taa_surface_size: (self.anti_aliasing == AntiAliasing::Taa)
+                    .then_some([self.config.width.max(1), self.config.height.max(1)]),
+            },
+        );
+    }
+
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
-        self.render_with_egui(
-            scene,
-            &egui::Context::default(),
-            egui::FullOutput::default(),
-        )
+        let context = egui::Context::default();
+        self.prepare_viewport_ui(scene, &context);
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(self.config.width as f32, self.config.height as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| scene.egui_ui(ui),
+        );
+        self.render_with_egui(scene, &context, output)
     }
 
     pub fn render_with_egui(
@@ -1403,16 +1532,6 @@ impl Renderer {
         scene: &Scene,
         context: &egui::Context,
         output: egui::FullOutput,
-    ) -> Result<()> {
-        self.render_with_egui_and_viewport(scene, context, output, None)
-    }
-
-    pub(crate) fn render_with_egui_and_viewport(
-        &mut self,
-        scene: &Scene,
-        context: &egui::Context,
-        output: egui::FullOutput,
-        viewport_rect: Option<egui::Rect>,
     ) -> Result<()> {
         let egui::FullOutput {
             shapes,
@@ -1431,7 +1550,8 @@ impl Renderer {
         textures_delta.clear();
 
         let paint_jobs = context.tessellate(shapes, pixels_per_point);
-        let result = self.render_frame(scene, &paint_jobs, pixels_per_point, viewport_rect);
+        let viewports = viewport_ui_frame(context).rects;
+        let result = self.render_frame(scene, &paint_jobs, pixels_per_point, &viewports);
         for id in texture_ids_to_free {
             self.egui_renderer.free_texture(&id);
         }
@@ -1443,7 +1563,7 @@ impl Renderer {
         scene: &Scene,
         paint_jobs: &[egui::ClippedPrimitive],
         pixels_per_point: f32,
-        viewport_rect: Option<egui::Rect>,
+        viewport_rects: &HashMap<usize, egui::Rect>,
     ) -> Result<()> {
         if !self.is_surface_configured {
             return Ok(());
@@ -1465,17 +1585,19 @@ impl Renderer {
             self.fps_window_start = now;
         }
 
-        let viewport_bounds = match viewport_rect {
-            Some(rect) => egui_rect_to_viewport_pixels(
-                rect,
-                pixels_per_point,
-                self.config.width,
-                self.config.height,
-            )
-            .unwrap_or([0, 0, 0, 0]),
-            None => viewport_pixels(self.config.width, self.config.height).unwrap_or([0, 0, 0, 0]),
-        };
-        let mut viewports = find_viewports_in_rect(scene, viewport_bounds)?;
+        let viewport_bounds = viewport_rects
+            .iter()
+            .filter_map(|(&id, &rect)| {
+                egui_rect_to_viewport_pixels(
+                    rect,
+                    pixels_per_point,
+                    self.config.width,
+                    self.config.height,
+                )
+                .map(|bounds| (id, bounds))
+            })
+            .collect();
+        let mut viewports = find_viewports_in_rect(scene, &viewport_bounds)?;
         if self.anti_aliasing == AntiAliasing::Taa && viewports.len() > 1 {
             bail!("TAA currently supports only one active camera viewport");
         }
@@ -1501,7 +1623,6 @@ impl Renderer {
         }
 
         self.viewport_targets.truncate(viewports.len());
-        let mut viewport_images = HashMap::with_capacity(viewports.len());
         for (index, viewport) in viewports.iter().enumerate() {
             let [_, _, width, height] = viewport.camera.viewport_pixels;
             let (target_width, target_height) = if self.anti_aliasing == AntiAliasing::Taa {
@@ -1524,6 +1645,11 @@ impl Renderer {
                     1,
                     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 ));
+                // egui expects gamma-encoded samples, not an sRGB-decoded texture view.
+                let ui_view = output.texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(self.surface_format.remove_srgb_suffix()),
+                    ..Default::default()
+                });
                 let intermediate = if self.anti_aliasing.sample_count() > 1 {
                     Some(Texture::create_render_target_with_size(
                         &self.device,
@@ -1562,6 +1688,7 @@ impl Renderer {
                     height: target_height,
                     anti_aliasing: self.anti_aliasing,
                     output,
+                    ui_view,
                     intermediate,
                     depth,
                 };
@@ -1572,31 +1699,30 @@ impl Renderer {
                 }
             }
             let target = &self.viewport_targets[index];
-            let [x, y, width, height] = viewport.camera.viewport_pixels;
-            let (uv_min, uv_max) = if self.anti_aliasing == AntiAliasing::Taa {
-                (
-                    [
-                        x as f32 / target_width.max(1) as f32,
-                        y as f32 / target_height.max(1) as f32,
-                    ],
-                    [
-                        (x + width) as f32 / target_width.max(1) as f32,
-                        (y + height) as f32 / target_height.max(1) as f32,
-                    ],
-                )
-            } else {
-                ([0.0, 0.0], [1.0, 1.0])
-            };
-            viewport_images.insert(
-                viewport.display_object_id,
-                ViewportImage {
-                    texture: Rc::clone(&target.output),
-                    uv_min,
-                    uv_max,
-                },
-            );
+            if let Some(texture_id) = self.viewport_texture_ids.get(&viewport.display_object_id) {
+                self.egui_renderer.update_egui_texture_from_wgpu_texture(
+                    &self.device,
+                    &target.ui_view,
+                    wgpu::FilterMode::Linear,
+                    *texture_id,
+                );
+            }
         }
 
+        if self.gizmos_enabled
+            && self.gizmo_models.is_none()
+            && viewports
+                .iter()
+                .any(|viewport| is_editor_gizmo_viewport(&viewport.root))
+        {
+            self.gizmo_models = Some(create_gizmo_models(
+                &self.device,
+                &self.queue,
+                &self.texture_bind_group_layout,
+            )?);
+        }
+        let gizmo_models = self.gizmo_models.clone();
+        let gizmos_enabled = self.gizmos_enabled;
         let default_background = self.clear_color;
         let mut draw_items = Vec::new();
         let collider_view_enabled = self.collider_view_enabled;
@@ -1641,22 +1767,73 @@ impl Renderer {
             }
             viewport.draw_items = start..draw_items.len();
 
-            if collider_view_enabled {
+            let editor_gizmos = gizmos_enabled && is_editor_gizmo_viewport(&viewport.root);
+            if collider_view_enabled || editor_gizmos {
                 let collider_start = draw_items.len();
                 for (root, parent_transform, parent_transform_2d) in &roots {
-                    collect_collider_draw_items_with_scope(
-                        root,
-                        *parent_transform,
-                        *parent_transform_2d,
-                        viewport.camera.position,
-                        chunk_render_distance,
-                        true,
-                        viewport.camera.mode,
-                        Some(&frustum),
-                        skip_nested_viewports,
-                        &mut resolve_primitive,
-                        &mut draw_items,
-                    )?;
+                    let modes: &[CameraMode] = if is_editor_gizmo_viewport(&viewport.root) {
+                        &[CameraMode::TwoD, CameraMode::ThreeD]
+                    } else {
+                        std::slice::from_ref(&viewport.camera.mode)
+                    };
+                    if collider_view_enabled {
+                        for mode in modes {
+                            collect_collider_draw_items_with_scope(
+                                root,
+                                *parent_transform,
+                                *parent_transform_2d,
+                                viewport.camera.position,
+                                chunk_render_distance,
+                                true,
+                                *mode,
+                                Some(&frustum),
+                                skip_nested_viewports,
+                                &mut resolve_primitive,
+                                &mut draw_items,
+                            )?;
+                        }
+                    }
+                    if editor_gizmos {
+                        let mut gizmos = Vec::new();
+                        collect_scene_gizmos(
+                            root,
+                            *parent_transform,
+                            *parent_transform_2d,
+                            viewport.camera.position,
+                            chunk_render_distance,
+                            true,
+                            skip_nested_viewports,
+                            &mut gizmos,
+                        );
+                        let models = gizmo_models
+                            .as_ref()
+                            .expect("editor gizmo models initialized");
+                        for gizmo in gizmos {
+                            let (model, color) = match gizmo.kind {
+                                GizmoKind::PerspectiveCamera => {
+                                    (&models.perspective, [0.2, 0.8, 1.0])
+                                }
+                                GizmoKind::OrthographicCamera => {
+                                    (&models.orthographic, [0.2, 0.8, 1.0])
+                                }
+                                GizmoKind::Light => (&models.light, [1.0, 0.85, 0.2]),
+                            };
+                            if is_visible(&model.bounds, gizmo.transform, &frustum) {
+                                draw_items.push(DrawItem {
+                                    model: Rc::clone(model),
+                                    instance: InstanceRaw::from_world_transform(
+                                        gizmo.transform,
+                                        color,
+                                    ),
+                                    material_keys: Vec::new(),
+                                    sort_position: transform_position(
+                                        gizmo.transform,
+                                        model.bounds.center,
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
                 viewport.collider_draw_items = collider_start..draw_items.len();
             }
@@ -1674,19 +1851,11 @@ impl Renderer {
             )?);
             viewport.sprite_draws = start..pending_2d_draws.len();
         }
-        let ui_overlay_start = pending_2d_draws.len();
-        pending_2d_draws.extend(collect_viewport_composite_draws(
-            &viewports,
-            &viewport_images,
-            self.config.width,
-            self.config.height,
-        )?);
         let (ui_vertices, ui_draw_calls) = build_ui_draw_calls(
             &self.device,
             &self.ui_texture_bind_group_layout,
             pending_2d_draws,
         );
-        let ui_overlay_draws = ui_overlay_start..ui_draw_calls.len();
         self.ensure_ui_vertex_capacity(ui_vertices.len());
         if !ui_vertices.is_empty() {
             self.queue.write_buffer(
@@ -2241,40 +2410,6 @@ impl Renderer {
                     pass.set_bind_group(0, &draw.bind_group, &[]);
                     pass.draw(draw.vertices.clone(), 0..1);
                 }
-            }
-        }
-
-        if !ui_overlay_draws.is_empty() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Viewport Composite Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.ui_pipeline);
-            pass.set_vertex_buffer(0, self.ui_vertex_buffer.slice(..));
-            pass.set_viewport(
-                0.0,
-                0.0,
-                self.config.width as f32,
-                self.config.height as f32,
-                0.0,
-                1.0,
-            );
-            pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-            for draw in &ui_draw_calls[ui_overlay_draws] {
-                pass.set_bind_group(0, &draw.bind_group, &[]);
-                pass.draw(draw.vertices.clone(), 0..1);
             }
         }
 
@@ -2837,7 +2972,7 @@ fn world_transform_3d(parent: ChunkAwareTransform, object: &Object) -> ChunkAwar
     ChunkAwareTransform {
         position: parent
             .position
-            .translated(ChunkPosition3D::from_3d(&transform), parent.linear),
+            .translated(transform.render_position(), parent.linear),
         linear: parent.linear * local_linear,
     }
 }
@@ -2865,6 +3000,31 @@ fn world_transform_2d(parent: ChunkAwareTransform, object: &Object) -> ChunkAwar
     }
 }
 
+/// Returns editor manipulation transforms relative to the camera without flattening chunk positions.
+pub fn editor_gizmo_transforms(
+    object: &Object,
+    camera: &Object,
+    is_2d: bool,
+) -> Option<(Matrix4<f32>, Matrix3<f32>, Matrix3<f32>)> {
+    fn hierarchy(object: &Object, is_2d: bool, include_object: bool) -> ChunkAwareTransform {
+        let mut objects = Vec::new();
+        let mut current = if include_object { Some(object.clone_handle()) } else { object.parent() };
+        while let Some(object) = current {
+            current = object.parent();
+            objects.push(object);
+        }
+        objects.into_iter().rev().fold(ChunkAwareTransform::identity(), |parent, object| {
+            if is_2d { world_transform_2d(parent, &object) } else { world_transform_3d(parent, &object) }
+        })
+    }
+
+    let parent = hierarchy(object, is_2d, false);
+    let world = if is_2d { world_transform_2d(parent, object) } else { world_transform_3d(parent, object) };
+    let camera = hierarchy(camera, false, true);
+    camera.linear.invert()?;
+    Some((world.matrix_relative_to(camera.position), parent.linear, camera.linear))
+}
+
 fn viewport_pixels(width: u32, height: u32) -> Option<[u32; 4]> {
     (width > 0 && height > 0).then_some([0, 0, width, height])
 }
@@ -2883,23 +3043,11 @@ fn egui_rect_to_viewport_pixels(
         return None;
     }
 
-    let surface_width = surface_width as f32;
-    let surface_height = surface_height as f32;
-    let x_min = (rect.min.x * pixels_per_point)
-        .floor()
-        .clamp(0.0, surface_width) as u32;
-    let y_min = (rect.min.y * pixels_per_point)
-        .floor()
-        .clamp(0.0, surface_height) as u32;
-    let x_max = (rect.max.x * pixels_per_point)
-        .ceil()
-        .clamp(0.0, surface_width) as u32;
-    let y_max = (rect.max.y * pixels_per_point)
-        .ceil()
-        .clamp(0.0, surface_height) as u32;
-
-    viewport_pixels(x_max.saturating_sub(x_min), y_max.saturating_sub(y_min))
-        .map(|[_, _, width, height]| [x_min, y_min, width, height])
+    let width = ((rect.max.x * pixels_per_point).ceil() - (rect.min.x * pixels_per_point).floor())
+        .clamp(0.0, surface_width as f32) as u32;
+    let height = ((rect.max.y * pixels_per_point).ceil() - (rect.min.y * pixels_per_point).floor())
+        .clamp(0.0, surface_height as f32) as u32;
+    viewport_pixels(width, height)
 }
 
 #[cfg(test)]
@@ -2911,10 +3059,33 @@ fn find_viewports(
     let Some(bounds) = viewport_pixels(surface_width, surface_height) else {
         return Ok(Vec::new());
     };
-    find_viewports_in_rect(scene, bounds)
+    let displays = scene
+        .descendants()
+        .filter(|object| has_active_viewport(object))
+        .filter_map(|object| viewport_display_target(&object))
+        .map(|target| (target.identity(), bounds))
+        .collect();
+    find_viewports_in_rect(scene, &displays)
 }
 
-fn find_viewports_in_rect(scene: &Scene, viewport_bounds: [u32; 4]) -> Result<Vec<ViewportFrame>> {
+fn selected_scene_wide_viewport(scene: &Scene) -> Option<usize> {
+    scene
+        .descendants()
+        .filter(|object| {
+            has_active_viewport(object)
+                && viewport_display_target(object).is_some()
+                && object
+                    .component_status::<ViewportScene>()
+                    .is_some_and(|status| status.is_active())
+        })
+        .map(|object| object.identity())
+        .last()
+}
+
+fn find_viewports_in_rect(
+    scene: &Scene,
+    viewport_bounds: &HashMap<usize, [u32; 4]>,
+) -> Result<Vec<ViewportFrame>> {
     fn find_camera(
         object: &Object,
         parent_transform: ChunkAwareTransform,
@@ -2934,53 +3105,57 @@ fn find_viewports_in_rect(scene: &Scene, viewport_bounds: [u32; 4]) -> Result<Ve
             .component_status::<Camera>()
             .is_some_and(|status| status.is_active())
         {
-            if let Some(camera) = object.get_component::<Camera>() {
+            let camera_name = object.name();
+            if let Some(mut camera) = object.get_component_mut::<Camera>() {
                 if camera.is_active() {
                     if active_camera.is_some() {
-                        bail!(
-                            "Viewport '{}' has multiple active cameras; only one camera may be active per viewport",
+                        camera.set_active(false);
+                        log::warn!(
+                            "Disabled camera '{}' because viewport '{}' already has an active camera",
+                            camera_name,
                             viewport_name
                         );
-                    }
-                    let (camera_transform, projection) = match camera.mode() {
-                        CameraMode::ThreeD => {
-                            let aspect_ratio = pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
-                            (
-                                world_transform,
-                                cgmath::perspective(
-                                    cgmath::Deg(camera.fov_y_degrees()),
-                                    aspect_ratio,
-                                    camera.near(),
-                                    camera.far(),
-                                ),
-                            )
+                    } else {
+                        let (camera_transform, projection) = match camera.mode() {
+                            CameraMode::ThreeD => {
+                                let aspect_ratio = pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
+                                (
+                                    world_transform,
+                                    cgmath::perspective(
+                                        cgmath::Deg(camera.fov_y_degrees()),
+                                        aspect_ratio,
+                                        camera.near(),
+                                        camera.far(),
+                                    ),
+                                )
+                            }
+                            CameraMode::TwoD => {
+                                let aspect_ratio = pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
+                                let half_height = camera.orthographic_size() * 0.5;
+                                (
+                                    world_transform_2d,
+                                    cgmath::ortho(
+                                        -half_height * aspect_ratio,
+                                        half_height * aspect_ratio,
+                                        -half_height,
+                                        half_height,
+                                        -1000.0,
+                                        1000.0,
+                                    ),
+                                )
+                            }
+                        };
+                        if let Some(view_linear) = camera_transform.linear.invert() {
+                            active_camera.replace(CameraFrame {
+                                view_position: [0.0, 0.0, 0.0, 1.0],
+                                view_projection: OPENGL_TO_WGPU_MATRIX
+                                    * projection
+                                    * Matrix4::from(view_linear),
+                                viewport_pixels: pixel_viewport,
+                                mode: camera.mode(),
+                                position: camera_transform.position,
+                            });
                         }
-                        CameraMode::TwoD => {
-                            let aspect_ratio = pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
-                            let half_height = camera.orthographic_size() * 0.5;
-                            (
-                                world_transform_2d,
-                                cgmath::ortho(
-                                    -half_height * aspect_ratio,
-                                    half_height * aspect_ratio,
-                                    -half_height,
-                                    half_height,
-                                    -1000.0,
-                                    1000.0,
-                                ),
-                            )
-                        }
-                    };
-                    if let Some(view_linear) = camera_transform.linear.invert() {
-                        active_camera.replace(CameraFrame {
-                            view_position: [0.0, 0.0, 0.0, 1.0],
-                            view_projection: OPENGL_TO_WGPU_MATRIX
-                                * projection
-                                * Matrix4::from(view_linear),
-                            viewport_pixels: pixel_viewport,
-                            mode: camera.mode(),
-                            position: camera_transform.position,
-                        });
                     }
                 }
             }
@@ -3005,7 +3180,7 @@ fn find_viewports_in_rect(scene: &Scene, viewport_bounds: [u32; 4]) -> Result<Ve
         object: &Object,
         parent_transform: ChunkAwareTransform,
         parent_transform_2d: ChunkAwareTransform,
-        viewport_bounds: [u32; 4],
+        viewport_bounds: &HashMap<usize, [u32; 4]>,
         scene_wide_id: Option<usize>,
         viewports: &mut Vec<ViewportFrame>,
     ) -> Result<()> {
@@ -3020,10 +3195,12 @@ fn find_viewports_in_rect(scene: &Scene, viewport_bounds: [u32; 4]) -> Result<Ve
                 .is_some_and(|status| status.is_active());
             let is_selected =
                 scene_wide_id.map_or(!scene_wide, |id| scene_wide && object.identity() == id);
-            if is_selected && !viewports.is_empty() {
-                bail!("Only one full-window Viewport is currently supported");
-            }
-            if is_selected && viewport_bounds[2] > 0 && viewport_bounds[3] > 0 {
+            if let Some(target) = viewport_display_target(object)
+                && let Some(&viewport_bounds) = viewport_bounds.get(&target.identity())
+                && is_selected
+                && viewport_bounds[2] > 0
+                && viewport_bounds[3] > 0
+            {
                 let mut camera = None;
                 find_camera(
                     object,
@@ -3052,15 +3229,21 @@ fn find_viewports_in_rect(scene: &Scene, viewport_bounds: [u32; 4]) -> Result<Ve
                             viewport_bounds,
                             &mut camera,
                         )?;
-                        if camera.is_some() {
-                            break;
-                        }
                     }
                 }
                 if let Some(camera) = camera {
+                    if viewports
+                        .iter()
+                        .any(|viewport| viewport.display_object_id == target.identity())
+                    {
+                        bail!(
+                            "Multiple viewports target the same Egui viewport widget '{}'",
+                            target.name()
+                        );
+                    }
                     viewports.push(ViewportFrame {
                         root: object.clone(),
-                        display_object_id: object.identity(),
+                        display_object_id: target.identity(),
                         scene_wide,
                         parent_transform,
                         parent_transform_2d,
@@ -3090,19 +3273,7 @@ fn find_viewports_in_rect(scene: &Scene, viewport_bounds: [u32; 4]) -> Result<Ve
         Ok(())
     }
 
-    let scene_wide_viewports = scene
-        .descendants()
-        .filter(|object| {
-            object
-                .component_status::<Viewport>()
-                .is_some_and(|status| status.is_active())
-                && object
-                    .component_status::<ViewportScene>()
-                    .is_some_and(|status| status.is_active())
-        })
-        .map(|object| object.identity())
-        .collect::<Vec<_>>();
-    let scene_wide_id = scene_wide_viewports.last().copied();
+    let scene_wide_id = selected_scene_wide_viewport(scene);
     let mut viewports = Vec::new();
     for object in scene.objects() {
         visit(
@@ -3140,50 +3311,6 @@ fn viewport_scene_roots(
             viewport.parent_transform_2d,
         )]
     }
-}
-
-fn collect_viewport_composite_draws(
-    viewports: &[ViewportFrame],
-    viewport_images: &HashMap<usize, ViewportImage>,
-    width: u32,
-    height: u32,
-) -> Result<Vec<PendingUiDraw>> {
-    let mut draws = Vec::new();
-    let mut order = 0;
-    for viewport in viewports {
-        let image = viewport_images
-            .get(&viewport.display_object_id)
-            .ok_or_else(|| anyhow!("Viewport output texture was not created"))?;
-        let [x, y, viewport_width, viewport_height] = viewport.camera.viewport_pixels;
-        let [u_min, v_min] = image.uv_min;
-        let [u_max, v_max] = image.uv_max;
-        let vertices = ui_rect_vertices_with_uv(
-            UiRectF {
-                x: x as f32,
-                y: y as f32,
-                width: viewport_width as f32,
-                height: viewport_height as f32,
-            },
-            [1.0; 4],
-            [
-                [u_min, v_min],
-                [u_max, v_min],
-                [u_max, v_max],
-                [u_min, v_max],
-            ],
-            width,
-            height,
-        );
-        push_ui_draw(
-            vertices,
-            Rc::clone(&image.texture),
-            0,
-            &mut order,
-            &mut draws,
-        );
-    }
-    draws.sort_by_key(|draw| (draw.z_index, draw.order));
-    Ok(draws)
 }
 
 fn collect_sprite_draws(
@@ -3338,6 +3465,7 @@ fn ui_rect_vertices(
     )
 }
 
+#[cfg(test)]
 fn ui_rect_vertices_with_uv(
     rect: UiRectF,
     color: [f32; 4],
@@ -3379,6 +3507,20 @@ fn has_active_viewport(object: &Object) -> bool {
     object
         .component_status::<Viewport>()
         .is_some_and(|status| status.is_active())
+}
+
+fn has_viewport_widget(object: &Object) -> bool {
+    object
+        .get_component::<EguiWidget>()
+        .is_some_and(|widget| matches!(widget.kind(), EguiWidgetKind::Viewport { .. }))
+}
+
+fn viewport_display_target(object: &Object) -> Option<Object> {
+    let target = object
+        .get_component::<Viewport>()?
+        .target()?
+        .resolve(object)?;
+    has_viewport_widget(&target).then_some(target)
 }
 
 fn find_world_environment(root: &Object) -> Result<Option<WorldEnvironment>> {
@@ -3774,6 +3916,179 @@ fn collect_collider_draw_items_with_scope(
     Ok(())
 }
 
+fn is_editor_gizmo_viewport(object: &Object) -> bool {
+    object
+        .component_status::<EditorGizmoViewport>()
+        .is_some_and(|status| status.is_active())
+}
+
+fn collect_scene_gizmos(
+    object: &Object,
+    parent_3d: ChunkAwareTransform,
+    parent_2d: ChunkAwareTransform,
+    camera_position: ChunkPosition3D,
+    chunk_render_distance: u32,
+    root: bool,
+    skip_nested_viewports: bool,
+    gizmos: &mut Vec<SceneGizmo>,
+) {
+    if is_editor_gizmo_viewport(object)
+        || (skip_nested_viewports && !root && has_active_viewport(object))
+    {
+        return;
+    }
+
+    let world_3d = world_transform_3d(parent_3d, object);
+    let world_2d = world_transform_2d(parent_2d, object);
+    if object
+        .component_status::<Camera>()
+        .is_some_and(|status| status.is_active())
+        && let Some(camera) = object.get_component::<Camera>()
+    {
+        let (world, kind, half_height) = match camera.mode() {
+            CameraMode::TwoD => (
+                world_2d,
+                GizmoKind::OrthographicCamera,
+                camera.orthographic_size() * 0.5,
+            ),
+            CameraMode::ThreeD => (
+                world_3d,
+                GizmoKind::PerspectiveCamera,
+                (camera.fov_y_degrees().to_radians() * 0.5).tan(),
+            ),
+        };
+        if world
+            .position
+            .is_within_chunk_render_distance(camera_position, chunk_render_distance)
+        {
+            gizmos.push(SceneGizmo {
+                kind,
+                transform: world.matrix_relative_to(camera_position)
+                    * Matrix4::from_nonuniform_scale(
+                        half_height * camera.aspect_ratio(),
+                        half_height,
+                        1.0,
+                    ),
+            });
+        }
+    }
+    if object
+        .component_status::<Light>()
+        .is_some_and(|status| status.is_active())
+        && let Some(light) = object.get_component::<Light>()
+        && light.light_type() != LightType::Ambient
+        && world_3d
+            .position
+            .is_within_chunk_render_distance(camera_position, chunk_render_distance)
+    {
+        gizmos.push(SceneGizmo {
+            kind: GizmoKind::Light,
+            transform: world_3d.matrix_relative_to(camera_position),
+        });
+    }
+    for child in object.children() {
+        collect_scene_gizmos(
+            &child,
+            world_3d,
+            world_2d,
+            camera_position,
+            chunk_render_distance,
+            false,
+            skip_nested_viewports,
+            gizmos,
+        );
+    }
+}
+
+fn create_gizmo_models(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+) -> Result<GizmoModels> {
+    fn line_model(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+    ) -> Result<Rc<Model>> {
+        let mut model = resources::create_primitive_model(
+            PrimitiveShape::new(PrimitiveKind::Cube, [1.0; 3]),
+            device,
+            queue,
+            layout,
+        )?;
+        let vertices: Vec<ModelVertex> = positions
+            .iter()
+            .map(|&position| ModelVertex {
+                position,
+                ..ModelVertex::zeroed()
+            })
+            .collect();
+        let mesh = &mut model.meshes[0];
+        mesh.vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Gizmo vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        mesh.wireframe_index_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Gizmo line indices"),
+                contents: bytemuck::cast_slice(indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+        mesh.num_wireframe_elements = indices.len() as u32;
+        model.bounds = BoundingSphere::from_positions(positions.iter().copied().map(Vector3::from));
+        Ok(Rc::new(model))
+    }
+
+    let corners = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let perspective = line_model(
+        device,
+        queue,
+        layout,
+        &corners,
+        &[0, 1, 1, 2, 2, 3, 3, 0, 4, 0, 4, 1, 4, 2, 4, 3],
+    )?;
+    let orthographic = line_model(
+        device,
+        queue,
+        layout,
+        &[
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ],
+        &[0, 1, 1, 2, 2, 3, 3, 0],
+    )?;
+    let light = line_model(
+        device,
+        queue,
+        layout,
+        &[
+            [-0.3, 0.0, 0.0],
+            [0.3, 0.0, 0.0],
+            [0.0, -0.3, 0.0],
+            [0.0, 0.3, 0.0],
+            [0.0, 0.0, -0.3],
+            [0.0, 0.0, 0.3],
+        ],
+        &[0, 1, 2, 3, 4, 5],
+    )?;
+    Ok(GizmoModels {
+        perspective,
+        orthographic,
+        light,
+    })
+}
+
 fn collider_offset_transform_2d(collider: Collider2D) -> Matrix4<f32> {
     let offset = collider.offset_position();
     Matrix4::from_translation(Vector3::new(offset[0], offset[1], 0.0))
@@ -3902,7 +4217,8 @@ mod tests {
     fn viewport_finds_a_camera_anywhere_in_its_descendants() {
         let mut scene = Scene::new();
         let mut viewport_object = scene.create_object("Viewport");
-        viewport_object.add_component(Viewport::new());
+        viewport_object.add_component(Viewport::for_target(&viewport_object));
+        viewport_object.add_component(EguiWidget::viewport());
 
         let mut parent = viewport_object.create_object("Camera Parent");
         let mut parent_transform = Transform3D::new();
@@ -3930,7 +4246,8 @@ mod tests {
     fn viewport_builds_an_orthographic_camera_for_2d_scenes() {
         let mut scene = Scene::new();
         let mut viewport = scene.create_object("2D Viewport");
-        viewport.add_component(Viewport::new());
+        viewport.add_component(Viewport::for_target(&viewport));
+        viewport.add_component(EguiWidget::viewport());
         let camera = viewport.create_object("2D Camera");
         let mut transform = Transform2D::new();
         transform.override_position(cgmath::Vector2::new(3.0, 2.0));
@@ -3952,7 +4269,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_uses_the_full_window_without_ui_components() {
+    fn viewport_requires_a_drawn_ui_target() {
         let mut scene = Scene::new();
         let mut viewport = scene.create_object("Viewport");
         viewport.add_component(Viewport::new());
@@ -3960,9 +4277,67 @@ mod tests {
         camera.add_component(Transform3D::new());
         camera.add_component(Camera::new_3d(1.0));
 
-        let viewports = find_viewports(&scene, 800, 600).unwrap();
+        assert!(
+            find_viewports_in_rect(&scene, &HashMap::new())
+                .unwrap()
+                .is_empty()
+        );
+
+        viewport.add_component(EguiWidget::viewport());
+        let target = crate::core::scene::ObjectReference::from_object(&viewport);
+        viewport
+            .get_component_mut::<Viewport>()
+            .unwrap()
+            .set_target(Some(target));
+        let context = egui::Context::default();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| scene.egui_ui(ui),
+        );
+        let rects = viewport_ui_frame(&context).rects;
+        let bounds = rects
+            .into_iter()
+            .filter_map(|(id, rect)| {
+                egui_rect_to_viewport_pixels(rect, 1.0, 800, 600).map(|rect| (id, rect))
+            })
+            .collect();
+        let viewports = find_viewports_in_rect(&scene, &bounds).unwrap();
         assert_eq!(viewports.len(), 1);
         assert_eq!(viewports[0].camera.viewport_pixels, [0, 0, 800, 600]);
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn viewport_uses_a_separate_widget_and_rejects_duplicate_targets() {
+        let mut scene = Scene::new();
+        let target = scene.create_object("Display");
+        target.add_component(EguiWidget::viewport());
+        let mut viewport = scene.create_object("Viewport");
+        viewport.add_component(Viewport::for_target(&target));
+        let camera = viewport.create_object("Camera");
+        camera.add_component(Transform3D::new());
+        camera.add_component(Camera::new_3d(1.0));
+        let bounds = HashMap::from([(target.identity(), [10, 20, 300, 200])]);
+        let viewports = find_viewports_in_rect(&scene, &bounds).unwrap();
+        assert_eq!(viewports.len(), 1);
+        assert_eq!(viewports[0].display_object_id, target.identity());
+        assert_eq!(viewports[0].camera.viewport_pixels, [10, 20, 300, 200]);
+
+        let mut second = scene.create_object("Second viewport");
+        second.add_component(Viewport::for_target(&target));
+        let camera = second.create_object("Camera");
+        camera.add_component(Transform3D::new());
+        camera.add_component(Camera::new_3d(1.0));
+        assert!(find_viewports_in_rect(&scene, &bounds).is_err());
+
+        scene.destroy_object(&target);
+        assert!(find_viewports_in_rect(&scene, &bounds).unwrap().is_empty());
     }
 
     #[test]
@@ -3978,34 +4353,310 @@ mod tests {
     }
 
     #[test]
-    fn renderer_rejects_multiple_full_window_viewports() {
+    fn renderer_supports_multiple_viewport_targets() {
         let mut scene = Scene::new();
-        for name in ["Viewport One", "Viewport Two"] {
+        let mut bounds = HashMap::new();
+        for (index, name) in ["Viewport One", "Viewport Two"].into_iter().enumerate() {
             let mut viewport = scene.create_object(name);
-            viewport.add_component(Viewport::new());
+            viewport.add_component(Viewport::for_target(&viewport));
+            viewport.add_component(EguiWidget::viewport());
             let camera = viewport.create_object("Camera");
             camera.add_component(Transform3D::new());
             camera.add_component(Camera::new_3d(1.0));
+            bounds.insert(viewport.identity(), [0, 0, 400 + index as u32 * 100, 300]);
         }
 
-        let Err(error) = find_viewports(&scene, 800, 600) else {
-            panic!("multiple full-window viewports should be rejected");
+        let viewports = find_viewports_in_rect(&scene, &bounds).unwrap();
+        assert_eq!(viewports.len(), 2);
+        assert_eq!(viewports[0].camera.viewport_pixels, [0, 0, 400, 300]);
+        assert_eq!(viewports[1].camera.viewport_pixels, [0, 0, 500, 300]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a working X11 display and GPU"]
+    #[allow(deprecated)]
+    fn viewport_texture_renders_through_egui_on_gpu() {
+        use winit::{
+            dpi::PhysicalSize, event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11,
+            window::Window,
         };
-        assert!(error.to_string().contains("Only one full-window Viewport"));
+
+        let event_loop = EventLoop::builder()
+            .with_x11()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let window = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_visible(false)
+                        .with_inner_size(PhysicalSize::new(320, 240)),
+                )
+                .unwrap(),
+        );
+        let mut renderer = pollster::block_on(Renderer::new(window)).unwrap();
+        let mut scene = Scene::new();
+        let target = scene.create_object("Display");
+        let mut viewport = scene.create_object("Viewport");
+        viewport.add_component(Viewport::for_target(&target));
+        viewport.add_component(ViewportScene);
+        viewport.add_component(EditorGizmoViewport);
+        let mut widget = EguiWidget::viewport();
+        *widget.kind_mut() = EguiWidgetKind::Viewport {
+            width: 120.0,
+            height: 80.0,
+        };
+        target.add_component(widget);
+        let mut environment = WorldEnvironment::new();
+        environment.set_background_color(Vector3::new(0.25, 0.0, 0.0));
+        viewport.add_component(environment);
+        let camera = viewport.create_object("Camera");
+        let mut editor_transform = Transform3D::new();
+        editor_transform.override_position(Vector3::new(0.0, 0.0, 3.0));
+        camera.add_component(editor_transform);
+        camera.add_component(Camera::new_3d(1.0));
+        viewport
+            .create_object("HUD")
+            .add_component(EguiWidget::label("Viewport HUD"));
+        let scene_camera = scene.create_object("Scene camera");
+        let mut transform = Transform3D::new();
+        transform.override_position(Vector3::new(-0.5, -0.5, 0.0));
+        scene_camera.add_component(transform);
+        let mut scene_camera_component = Camera::new_3d(1.0);
+        scene_camera_component.set_active(false);
+        scene_camera.add_component(scene_camera_component);
+        let light = scene.create_object("Light");
+        let mut transform = Transform3D::new();
+        transform.override_position(Vector3::new(0.5, 0.5, 0.0));
+        light.add_component(transform);
+        light.add_component(Light::point(Vector3::new(1.0, 1.0, 1.0), 1.0, 5.0));
+        let collider_2d = scene.create_object("2D collider");
+        let mut transform = Transform2D::new();
+        transform.override_position(cgmath::Vector2::new(-1.0, 0.0));
+        collider_2d.add_component(transform);
+        collider_2d.add_component(Collider2D::cuboid([0.3, 0.3]));
+        let collider_3d = scene.create_object("3D collider");
+        let mut transform = Transform3D::new();
+        transform.override_position(Vector3::new(1.0, 0.0, 0.0));
+        collider_3d.add_component(transform);
+        collider_3d.add_component(Collider3D::cuboid([0.3, 0.3, 0.3]));
+        let context = egui::Context::default();
+
+        for (mode, width, gizmos, colliders, editor_viewport) in [
+            (AntiAliasing::None, 120.0, false, false, true),
+            (AntiAliasing::None, 120.0, true, false, true),
+            (AntiAliasing::None, 120.0, false, true, true),
+            (AntiAliasing::Msaa4x, 130.0, true, true, true),
+            (AntiAliasing::Fxaa, 160.0, true, true, true),
+            (AntiAliasing::Taa, 140.0, true, true, true),
+            (AntiAliasing::None, 120.0, true, false, false),
+        ] {
+            if !renderer.supports_anti_aliasing(mode) {
+                continue;
+            }
+            renderer.set_gizmos_enabled(gizmos);
+            renderer.set_collider_view_enabled(colliders);
+            if !editor_viewport {
+                viewport.remove_component::<EditorGizmoViewport>();
+            }
+            *target.get_component_mut::<EguiWidget>().unwrap().kind_mut() =
+                EguiWidgetKind::Viewport {
+                    width,
+                    height: 80.0,
+                };
+            renderer.set_anti_aliasing(mode).unwrap();
+            renderer.prepare_viewport_ui(&scene, &context);
+            let texture_id = renderer.viewport_texture_ids[&target.identity()];
+            let output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 240.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut display = ui.new_child(egui::UiBuilder::new().max_rect(
+                        egui::Rect::from_min_size(egui::pos2(30.0, 40.0), egui::vec2(200.0, 150.0)),
+                    ));
+                    scene.egui_ui(&mut display);
+                },
+            );
+            assert!(output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id)
+            }));
+            assert!(output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Viewport HUD")
+            }));
+            let paint_jobs = context.tessellate(output.shapes.clone(), output.pixels_per_point);
+            renderer.render_with_egui(&scene, &context, output).unwrap();
+            assert_eq!(renderer.viewport_targets.len(), 1);
+            if mode != AntiAliasing::Taa {
+                assert_eq!(
+                    (
+                        renderer.viewport_targets[0].width,
+                        renderer.viewport_targets[0].height
+                    ),
+                    (width as u32, 80)
+                );
+            }
+            let extent = wgpu::Extent3d {
+                width: 320,
+                height: 240,
+                depth_or_array_layers: 1,
+            };
+            let screenshot = renderer.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Viewport test output"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: renderer.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Viewport test readback"),
+                size: 320 * 240 * 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                renderer
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("Viewport test encoder"),
+                    });
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [320, 240],
+                pixels_per_point: 1.0,
+            };
+            let commands = renderer.egui_renderer.update_buffers(
+                &renderer.device,
+                &renderer.queue,
+                &mut encoder,
+                &paint_jobs,
+                &screen,
+            );
+            {
+                let view = screenshot.create_view(&wgpu::TextureViewDescriptor::default());
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Viewport test egui pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                renderer
+                    .egui_renderer
+                    .render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
+            }
+            encoder.copy_texture_to_buffer(
+                screenshot.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(320 * 4),
+                        rows_per_image: Some(240),
+                    },
+                },
+                extent,
+            );
+            renderer
+                .queue
+                .submit(commands.into_iter().chain([encoder.finish()]));
+            let (send, receive) = std::sync::mpsc::channel();
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                send.send(result).unwrap()
+            });
+            renderer
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            receive.recv().unwrap().unwrap();
+            let pixels = buffer.get_mapped_range(..).unwrap();
+            let (red, blue) = match renderer.surface_format {
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => (2, 0),
+                _ => (0, 2),
+            };
+            let has_camera = pixels.chunks_exact(4).any(|pixel| {
+                pixel[blue] > 150
+                    && pixel[1] > 150
+                    && u16::from(pixel[blue]) > u16::from(pixel[red]) + 30
+            });
+            let has_light = pixels.chunks_exact(4).any(|pixel| {
+                pixel[red] > 200
+                    && pixel[1] > 200
+                    && u16::from(pixel[blue]) + 30 < u16::from(pixel[1])
+            });
+            let has_collider = |start_x: usize, end_x: usize| {
+                (45..115).any(|y| {
+                    (start_x..end_x).any(|x| {
+                        let pixel = &pixels[(y * 320 + x) * 4..][..4];
+                        pixel[red] > 220 && (80..180).contains(&pixel[1]) && pixel[blue] < 100
+                    })
+                })
+            };
+            let middle = 30 + width as usize / 2;
+            let expected_gizmos = gizmos && editor_viewport;
+            assert_eq!(has_camera, expected_gizmos, "{mode:?}: camera gizmo");
+            assert_eq!(has_light, expected_gizmos, "{mode:?}: light gizmo");
+            assert_eq!(
+                has_collider(30, middle),
+                colliders && editor_viewport,
+                "{mode:?}: 2D collider"
+            );
+            assert_eq!(
+                has_collider(middle, 30 + width as usize),
+                colliders,
+                "{mode:?}: 3D collider"
+            );
+            let inside = (110 * 320 + 35) * 4;
+            let outside = (5 * 320 + 5) * 4;
+            let expected_red: u8 = if renderer.surface_format.is_srgb() {
+                137
+            } else {
+                64
+            };
+            assert!(
+                pixels[inside + red].abs_diff(expected_red) <= 5 && pixels[inside + blue] < 30,
+                "{mode:?}: viewport pixel {:?}",
+                &pixels[inside..inside + 4]
+            );
+            assert!(
+                pixels[outside + blue] > 100 && pixels[outside + red] < 30,
+                "{mode:?}: outside pixel {:?}",
+                &pixels[outside..outside + 4]
+            );
+            drop(pixels);
+            buffer.unmap();
+        }
     }
 
     #[test]
-    fn egui_viewport_rect_converts_points_and_clamps_to_surface() {
+    fn egui_viewport_rect_converts_size_and_preserves_partially_clipped_views() {
         let rect = egui::Rect::from_min_max(egui::pos2(10.25, 20.5), egui::pos2(80.1, 40.1));
         let clipped = egui::Rect::from_min_max(egui::pos2(-10.25, 20.5), egui::pos2(80.1, 90.1));
 
         assert_eq!(
             egui_rect_to_viewport_pixels(rect, 1.5, 200, 120),
-            Some([15, 30, 106, 31])
+            Some([0, 0, 106, 31])
         );
         assert_eq!(
             egui_rect_to_viewport_pixels(clipped, 1.5, 100, 60),
-            Some([0, 30, 100, 30])
+            Some([0, 0, 100, 60])
         );
     }
 
@@ -4039,7 +4690,8 @@ mod tests {
     fn active_camera_selects_the_view_and_viewport_fills_the_window() {
         let mut scene = Scene::new();
         let mut left = scene.create_object("Left Viewport");
-        left.add_component(Viewport::new());
+        left.add_component(Viewport::for_target(&left));
+        left.add_component(EguiWidget::viewport());
 
         let first = left.create_object("Inactive Camera");
         first.add_component(Transform3D::new());
@@ -4082,17 +4734,66 @@ mod tests {
     }
 
     #[test]
-    fn viewport_rejects_multiple_active_cameras() {
+    fn camera_inherits_interpolated_rigid_body_position() {
         let mut scene = Scene::new();
         let mut viewport = scene.create_object("Viewport");
-        viewport.add_component(Viewport::new());
-        for _ in 0..2 {
-            let camera = viewport.create_object("Camera");
-            camera.add_component(Transform3D::new());
-            camera.add_component(Camera::new_3d(1.0));
-        }
+        viewport.add_component(Viewport::for_target(&viewport));
+        viewport.add_component(EguiWidget::viewport());
+        let mut player = viewport.create_object("Player");
+        player.add_component(Transform3D::new());
+        let mut body = crate::core::physics::RigidBody3D::new();
+        body.set_linear_velocity([2.0, 0.0, 0.0]);
+        player.add_component(body);
+        let camera = player.create_object("Camera");
+        camera.add_component(Transform3D::new());
+        camera.add_component(Camera::new_3d(1.0));
 
-        assert!(find_viewports(&scene, 800, 600).is_err());
+        let mut physics = crate::core::physics::PhysicsWorld3D::new();
+        physics.set_gravity([0.0, 0.0, 0.0]);
+        physics.step(&scene, std::time::Duration::from_millis(100));
+        physics.apply_render_interpolation(0.5);
+        let viewports = find_viewports(&scene, 800, 600).unwrap();
+        let position = viewports[0].camera.position.relative_to(ChunkPosition3D::origin(0.0));
+        assert!((position.x - 0.1).abs() < 0.001);
+        assert!((player.get_component::<Transform3D>().unwrap().position().x - 0.2).abs() < 0.001);
+        physics.clear_render_interpolation();
+    }
+
+    #[test]
+    fn viewport_disables_later_active_cameras() {
+        let mut scene = Scene::new();
+        let mut viewport = scene.create_object("Viewport");
+        viewport.add_component(Viewport::for_target(&viewport));
+        viewport.add_component(EguiWidget::viewport());
+        let first = viewport.create_object("First camera");
+        first.add_component(Transform3D::new());
+        first.add_component(Camera::new_3d(1.0));
+        let second = viewport.create_object("Second camera");
+        second.add_component(Transform3D::new());
+        second.add_component(Camera::new_3d(1.0));
+
+        assert_eq!(find_viewports(&scene, 800, 600).unwrap().len(), 1);
+        assert!(first.get_component::<Camera>().unwrap().is_active());
+        assert!(!second.get_component::<Camera>().unwrap().is_active());
+    }
+
+    #[test]
+    fn scene_wide_viewport_disables_cameras_in_later_roots() {
+        let mut scene = Scene::new();
+        let viewport = scene.create_object("Viewport");
+        viewport.add_component(Viewport::for_target(&viewport));
+        viewport.add_component(EguiWidget::viewport());
+        viewport.add_component(ViewportScene);
+        let first = scene.create_object("First camera");
+        first.add_component(Transform3D::new());
+        first.add_component(Camera::new_3d(1.0));
+        let second = scene.create_object("Second camera");
+        second.add_component(Transform3D::new());
+        second.add_component(Camera::new_3d(1.0));
+
+        assert_eq!(find_viewports(&scene, 800, 600).unwrap().len(), 1);
+        assert!(first.get_component::<Camera>().unwrap().is_active());
+        assert!(!second.get_component::<Camera>().unwrap().is_active());
     }
 
     #[test]
@@ -4158,8 +4859,9 @@ mod tests {
         nested_game_mesh.add_component(Mesh3D::new(Rc::clone(&model)));
 
         let mut editor_viewport = scene.create_object("Editor Viewport");
-        editor_viewport.add_component(Viewport::new());
+        editor_viewport.add_component(Viewport::for_target(&editor_viewport));
         editor_viewport.add_component(ViewportScene);
+        editor_viewport.add_component(EguiWidget::viewport());
         let editor_camera = editor_viewport.create_object("Editor Camera");
         editor_camera.add_component(Transform3D::new());
         editor_camera.add_component(Camera::new_3d(1.0));
@@ -4203,8 +4905,9 @@ mod tests {
     fn scene_wide_viewport_can_find_a_sibling_camera() {
         let mut scene = Scene::new();
         let viewport = scene.create_object("Game Viewport");
-        viewport.add_component(Viewport::new());
+        viewport.add_component(Viewport::for_target(&viewport));
         viewport.add_component(ViewportScene);
+        viewport.add_component(EguiWidget::viewport());
 
         let camera = scene.create_object("Game Camera");
         let mut camera_transform = Transform3D::new();
@@ -4227,15 +4930,17 @@ mod tests {
     fn later_scene_wide_viewport_takes_precedence() {
         let mut scene = Scene::new();
         let mut game_viewport = scene.create_object("Game Viewport");
-        game_viewport.add_component(Viewport::new());
+        game_viewport.add_component(Viewport::for_target(&game_viewport));
         game_viewport.add_component(ViewportScene);
+        game_viewport.add_component(EguiWidget::viewport());
         let game_camera = game_viewport.create_object("Game Camera");
         game_camera.add_component(Transform3D::new());
         game_camera.add_component(Camera::new_3d(1.0));
 
         let mut editor_viewport = scene.create_object("Editor Viewport");
-        editor_viewport.add_component(Viewport::new());
+        editor_viewport.add_component(Viewport::for_target(&editor_viewport));
         editor_viewport.add_component(ViewportScene);
+        editor_viewport.add_component(EguiWidget::viewport());
         let editor_camera = editor_viewport.create_object("Editor Camera");
         editor_camera.add_component(Transform3D::new());
         editor_camera.add_component(Camera::new_3d(1.0));
@@ -4378,6 +5083,133 @@ mod tests {
         });
         assert_eq!(rectangle.kind(), PrimitiveKind::Cube);
         assert_eq!(rectangle.dimensions(), [4.0, 6.0, 0.001]);
+    }
+
+    #[test]
+    fn editor_gizmo_transform_keeps_large_chunks_camera_relative() {
+        let mut scene = Scene::new();
+        let mut parent = scene.create_object("Parent");
+        let mut parent_transform = Transform3D::new();
+        parent_transform.set_chunk_size(100.0);
+        parent_transform.override_chunk(Vector3::new(1_000_000_000_000, 0, 0));
+        parent_transform.override_position(Vector3::new(1.0, 0.0, 0.0));
+        parent.add_component(parent_transform);
+        let child = parent.create_object("Child");
+        let mut child_transform = Transform3D::new();
+        child_transform.set_chunk_size(100.0);
+        child_transform.override_position(Vector3::new(3.0, 0.0, 0.0));
+        child.add_component(child_transform);
+        let camera = scene.create_object("Camera");
+        let mut camera_transform = Transform3D::new();
+        camera_transform.set_chunk_size(100.0);
+        camera_transform.override_chunk(Vector3::new(1_000_000_000_000, 0, 0));
+        camera.add_component(camera_transform);
+        let (world, _, _) = editor_gizmo_transforms(&child, &camera, false).unwrap();
+        assert!((world.w.x - 4.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn editor_gizmos_follow_hierarchy_and_exclude_the_editor_camera() {
+        let mut scene = Scene::new();
+        let mut editor = scene.create_object("Editor viewport");
+        editor.add_component(Viewport::new());
+        editor.add_component(EditorGizmoViewport);
+        let editor_camera = editor.create_object("Editor camera");
+        editor_camera.add_component(Transform3D::new());
+        editor_camera.add_component(Camera::new_3d(1.0));
+
+        let mut parent = scene.create_object("Parent");
+        let mut parent_transform = Transform3D::new();
+        parent_transform.set_chunk_size(100.0);
+        parent_transform.override_chunk(Vector3::new(1_000_000_000, 0, 0));
+        parent_transform.override_position(Vector3::new(2.0, 0.0, 0.0));
+        parent.add_component(parent_transform);
+        let camera = parent.create_object("Camera");
+        let mut transform = Transform3D::new();
+        transform.override_position(Vector3::new(3.0, 0.0, 0.0));
+        camera.add_component(transform);
+        let mut camera_component = Camera::new_3d(2.0);
+        camera_component.set_active(false);
+        camera.add_component(camera_component);
+        let light = parent.create_object("Light");
+        light.add_component(Transform3D::new());
+        light.add_component(Light::point(Vector3::new(1.0, 1.0, 1.0), 1.0, 10.0));
+        let ambient = parent.create_object("Ambient");
+        ambient.add_component(Light::ambient(Vector3::new(1.0, 1.0, 1.0), 1.0));
+        let camera_2d = scene.create_object("2D camera");
+        camera_2d.add_component(Transform2D::new());
+        camera_2d.add_component(Camera::new_2d(2.0));
+
+        let mut origin_transform = Transform3D::new();
+        origin_transform.set_chunk_size(100.0);
+        origin_transform.override_chunk(Vector3::new(1_000_000_000, 0, 0));
+        let origin = ChunkPosition3D::from_3d(&origin_transform);
+        let mut gizmos = Vec::new();
+        for root in scene.objects() {
+            collect_scene_gizmos(
+                &root,
+                ChunkAwareTransform::identity(),
+                ChunkAwareTransform::identity(),
+                origin,
+                1,
+                true,
+                false,
+                &mut gizmos,
+            );
+        }
+
+        assert!(is_editor_gizmo_viewport(&editor));
+        assert!(!is_editor_gizmo_viewport(&parent));
+        let camera_gizmo = gizmos
+            .iter()
+            .find(|gizmo| gizmo.kind == GizmoKind::PerspectiveCamera)
+            .unwrap();
+        assert_eq!(camera_gizmo.transform.w.x, 5.0);
+        assert_eq!(
+            gizmos
+                .iter()
+                .filter(|gizmo| gizmo.kind == GizmoKind::PerspectiveCamera)
+                .count(),
+            1
+        );
+        assert_eq!(
+            gizmos
+                .iter()
+                .filter(|gizmo| gizmo.kind == GizmoKind::Light)
+                .count(),
+            1
+        );
+        assert!(
+            gizmos
+                .iter()
+                .any(|gizmo| gizmo.kind == GizmoKind::OrthographicCamera)
+        );
+    }
+
+    #[test]
+    fn scene_gizmos_respect_nested_viewport_scope() {
+        let mut scene = Scene::new();
+        let mut root = scene.create_object("Root");
+        let mut nested = root.create_object("Nested viewport");
+        nested.add_component(Viewport::new());
+        let light = nested.create_object("Light");
+        light.add_component(Transform3D::new());
+        light.add_component(Light::point(Vector3::new(1.0, 1.0, 1.0), 1.0, 10.0));
+        let mut gizmos = Vec::new();
+        for skip_nested in [true, false] {
+            gizmos.clear();
+            collect_scene_gizmos(
+                &root,
+                ChunkAwareTransform::identity(),
+                ChunkAwareTransform::identity(),
+                ChunkPosition3D::origin(0.0),
+                0,
+                true,
+                skip_nested,
+                &mut gizmos,
+            );
+            assert_eq!(gizmos.len(), usize::from(!skip_nested));
+        }
     }
 
     #[test]

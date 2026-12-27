@@ -3,9 +3,15 @@ name = "engine"
 version = "0.1.0"
 edition = "2024"
 build = "src/build.rs"
+default-run = "engine"
+
+[workspace]
+members = ["script-library", "tests/script-library"]
+default-members = ["."]
+resolver = "2"
 
 [lib]
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib", "dylib"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +31,7 @@ pollster = "0.3"
 bytemuck = { version = "1.24", features = [ "derive" ] }
 cgmath = { version = "0.18", features = ["serde"] }
 slotmap = "1.1.1"
+uuid = { version = "1", features = ["v4", "js"] }
 rapier2d = "0.36.1"
 rapier3d = "0.36.1"
 
@@ -34,7 +41,12 @@ default-features = false
 features = ["png", "jpeg"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+flate2 = "1.1.11"
 libloading = "0.8"
+native-dialog = "0.9.7"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+trash = "5.2.6"
 
 [build-dependencies]
 anyhow = "1.0"

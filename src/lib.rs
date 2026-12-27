@@ -2,7 +2,11 @@ pub mod core;
 pub mod game;
 pub use egui;
 
+#[cfg(all(test, target_os = "linux"))]
+mod project_settings_tests;
+
 use std::{
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -22,15 +26,15 @@ use winit::dpi::PhysicalSize;
 use winit::event_loop::EventLoopProxy;
 use winit::{
     application::ApplicationHandler,
-    event::WindowEvent,
+    event::{DeviceEvent, DeviceId, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
     keyboard::KeyCode,
-    window::{Fullscreen, Window, WindowId},
+    window::{CursorGrabMode, Fullscreen, Window, WindowId},
 };
 
 pub use game::{
-    EditorCommand, EditorObjectKind, FrameDiagnostics, Game, RenderMode, SimulationState,
-    WindowCommand, WindowMode, WindowSettings,
+    EditorCommand, EditorObjectKind, FrameDiagnostics, Game, ProjectSettings, RenderMode,
+    SimulationState, StartupScene, WindowCommand, WindowMode, WindowSettings,
 };
 
 pub struct Engine;
@@ -42,7 +46,33 @@ impl Engine {
 }
 
 pub fn run<G: Game>(game: G) -> Result<()> {
-    core::transform::set_chunk_sizes(G::CHUNK_SIZE_2D, G::CHUNK_SIZE_3D);
+    run_with_project_settings(game, true)
+}
+
+/// Runs a host window without loading a project from the current directory.
+pub fn run_without_project_settings<G: Game>(game: G) -> Result<()> {
+    run_with_project_settings(game, false)
+}
+
+fn run_with_project_settings<G: Game>(game: G, load_project: bool) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let loaded_settings = if load_project {
+        ProjectSettings::load_optional(ProjectSettings::FILE_NAME)?
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let has_project_settings = loaded_settings.is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    let settings = loaded_settings.unwrap_or_else(ProjectSettings::for_game::<G>);
+    #[cfg(target_arch = "wasm32")]
+    let _ = load_project;
+    #[cfg(target_arch = "wasm32")]
+    let has_project_settings = false;
+    #[cfg(target_arch = "wasm32")]
+    let settings = ProjectSettings::for_game::<G>();
+    settings.validate()?;
+    core::transform::set_chunk_sizes(settings.chunk_size_2d, settings.chunk_size_3d);
 
     #[cfg(not(target_arch = "wasm32"))]
     let _ = env_logger::try_init();
@@ -55,7 +85,7 @@ pub fn run<G: Game>(game: G) -> Result<()> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut app = App::new(game);
+        let mut app = App::new(game, settings, has_project_settings);
         event_loop.run_app(&mut app)?;
         if let Some(error) = app.error {
             return Err(error);
@@ -64,11 +94,22 @@ pub fn run<G: Game>(game: G) -> Result<()> {
 
     #[cfg(target_arch = "wasm32")]
     {
-        let app = App::new(game, &event_loop);
+        let app = App::new(game, settings, has_project_settings, &event_loop);
         event_loop.spawn_app(app);
     }
 
     Ok(())
+}
+
+fn rebase_scene_chunks(scene: &Scene, settings: &ProjectSettings) {
+    for object in scene.descendants() {
+        if let Some(mut transform) = object.get_component_mut::<Transform2D>() {
+            transform.set_chunk_size(settings.chunk_size_2d);
+        }
+        if let Some(mut transform) = object.get_component_mut::<Transform3D>() {
+            transform.set_chunk_size(settings.chunk_size_3d);
+        }
+    }
 }
 
 struct State<G: Game> {
@@ -79,14 +120,51 @@ struct State<G: Game> {
     scene: Scene,
     game: G,
     input: Input,
+    cursor_lock_requested: bool,
+    cursor_grab: Option<CursorGrabMode>,
+    cursor_before_grab: Option<cgmath::Vector2<f64>>,
+    window_focused: bool,
     last_frame: Instant,
     fixed_accumulator: Duration,
     physics_2d: PhysicsWorld2D,
     physics_3d: PhysicsWorld3D,
+    settings: ProjectSettings,
+    has_project_settings: bool,
+}
+
+fn should_capture_cursor(requested: bool, state: SimulationState, focused: bool) -> bool {
+    requested && state == SimulationState::Running && focused
+}
+
+#[cfg(test)]
+mod cursor_capture_tests {
+    use super::*;
+
+    #[test]
+    fn capture_is_suspended_when_paused_stopped_or_unfocused() {
+        assert!(should_capture_cursor(true, SimulationState::Running, true));
+        assert!(!should_capture_cursor(true, SimulationState::Paused, true));
+        assert!(!should_capture_cursor(true, SimulationState::Stopped, true));
+        assert!(!should_capture_cursor(
+            true,
+            SimulationState::Running,
+            false
+        ));
+        assert!(!should_capture_cursor(
+            false,
+            SimulationState::Running,
+            true
+        ));
+    }
 }
 
 impl<G: Game> State<G> {
-    async fn new(window: Arc<Window>, mut game: G) -> Result<Self> {
+    async fn new(
+        window: Arc<Window>,
+        mut game: G,
+        settings: ProjectSettings,
+        has_project_settings: bool,
+    ) -> Result<Self> {
         let size = window.inner_size();
         let mut renderer = Renderer::new(window.clone()).await?;
         let egui_context = egui::Context::default();
@@ -100,19 +178,37 @@ impl<G: Game> State<G> {
             None,
         );
         renderer.resize(size.width, size.height);
-        renderer.set_anti_aliasing(G::ANTI_ALIASING)?;
-        renderer.set_chunk_render_distance(G::CHUNK_RENDER_DISTANCE);
+        renderer.set_anti_aliasing(settings.anti_aliasing)?;
+        renderer.set_chunk_render_distance(settings.chunk_render_distance);
 
         let mut scene = Scene::new();
-        let physics_2d = PhysicsWorld2D::new();
-        let physics_3d = PhysicsWorld3D::new();
-        if let Some(scene_path) = G::DEFAULT_SCENE_PATH {
-            scene.load(scene_path, &renderer).await?;
+        let mut physics_2d = PhysicsWorld2D::new();
+        let mut physics_3d = PhysicsWorld3D::new();
+        physics_2d.set_gravity(settings.gravity_2d);
+        physics_3d.set_gravity(settings.gravity_3d);
+        let startup_result = match &settings.startup_scene {
+            StartupScene::GameDefault => {
+                if let Some(scene_path) = G::DEFAULT_SCENE_PATH {
+                    scene.load(scene_path, &renderer).await
+                } else {
+                    Ok(())
+                }
+            }
+            StartupScene::None => Ok(()),
+            StartupScene::File(path) => scene.load_from_path(path, &renderer).await,
+        };
+        if let Err(error) = startup_result {
+            game.startup_scene_load_failed(error)?;
+        }
+        if has_project_settings {
+            rebase_scene_chunks(&scene, &settings);
         }
         game.initialize(&mut scene, size, &physics_2d, &physics_3d)?;
+        game.project_settings_changed(&settings);
         scene.prepare_assets(&renderer).await?;
         game.scene_changed(&scene);
 
+        let window_focused = window.has_focus();
         Ok(Self {
             window,
             renderer,
@@ -121,16 +217,78 @@ impl<G: Game> State<G> {
             scene,
             game,
             input: Input::default(),
+            cursor_lock_requested: false,
+            cursor_grab: None,
+            cursor_before_grab: None,
+            window_focused,
             last_frame: Instant::now(),
             fixed_accumulator: Duration::ZERO,
             physics_2d,
             physics_3d,
+            settings,
+            has_project_settings,
         })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
         self.renderer.resize(width, height);
         self.game.resize(&self.scene, width, height);
+    }
+
+    fn sync_cursor_lock(&mut self) {
+        let active = should_capture_cursor(
+            self.cursor_lock_requested,
+            self.game.simulation_state(),
+            self.window_focused,
+        );
+        if active && self.cursor_grab.is_none() {
+            let mode = match self.window.set_cursor_grab(CursorGrabMode::Locked) {
+                Ok(()) => CursorGrabMode::Locked,
+                Err(locked_error) => match self.window.set_cursor_grab(CursorGrabMode::Confined) {
+                    Ok(()) => CursorGrabMode::Confined,
+                    Err(confined_error) => {
+                        log::error!("Cannot lock the cursor: {locked_error}; {confined_error}");
+                        self.cursor_lock_requested = false;
+                        return;
+                    }
+                },
+            };
+            self.cursor_before_grab = self.input.cursor_position();
+            self.cursor_grab = Some(mode);
+            self.window.set_cursor_visible(false);
+            self.input.set_cursor_capture(true);
+        } else if !active && self.cursor_grab.take().is_some() {
+            if let Err(error) = self.window.set_cursor_grab(CursorGrabMode::None) {
+                log::error!("Cannot release the cursor: {error}");
+            }
+            self.window.set_cursor_visible(true);
+            self.input.set_cursor_capture(false);
+            if self.window_focused
+                && let Some(position) = self.cursor_before_grab.take()
+                && let Err(error) = self
+                    .window
+                    .set_cursor_position(winit::dpi::PhysicalPosition::new(position.x, position.y))
+            {
+                log::error!("Cannot restore the cursor position: {error}");
+            }
+        }
+        if self.cursor_grab.is_some() {
+            self.window.set_cursor_visible(false);
+        }
+        if self.cursor_grab == Some(CursorGrabMode::Confined) {
+            let size = self.window.inner_size();
+            if let Err(error) = self
+                .window
+                .set_cursor_position(winit::dpi::PhysicalPosition::new(
+                    size.width / 2,
+                    size.height / 2,
+                ))
+            {
+                log::error!("Cannot keep the confined cursor centered: {error}");
+                self.cursor_lock_requested = false;
+                self.sync_cursor_lock();
+            }
+        }
     }
 
     fn update_and_render(&mut self) -> Result<()> {
@@ -143,9 +301,12 @@ impl<G: Game> State<G> {
             wireframe_enabled: self.renderer.wireframe_enabled(),
             collider_view_enabled: self.renderer.collider_view_enabled(),
             wireframe_overlay_enabled: self.renderer.wireframe_overlay_enabled(),
+            gizmos_enabled: self.renderer.gizmos_enabled(),
         };
         self.game
             .update(&self.scene, &self.input, delta, &diagnostics);
+        self.renderer
+            .prepare_viewport_ui(&self.scene, &self.egui_context);
         let egui_input = self.egui_state.take_egui_input(&self.window);
         let egui_output = {
             let game = &mut self.game;
@@ -155,14 +316,13 @@ impl<G: Game> State<G> {
         };
         self.egui_state
             .handle_platform_output(&self.window, egui_output.platform_output.clone());
-        let viewport_rect = self.game.egui_viewport_rect();
         self.process_editor_commands();
         self.process_window_commands();
 
         if self.game.simulation_state() == SimulationState::Running {
-            self.scene.update(delta);
+            core::input::with_current_input(&self.input, || self.scene.update(delta));
 
-            let fixed_delta = Duration::from_secs_f64(1.0 / G::FIXED_UPDATE_HZ.max(1) as f64);
+            let fixed_delta = Duration::from_secs_f64(1.0 / self.settings.fixed_update_hz as f64);
             self.fixed_accumulator += delta.min(Duration::from_millis(250));
             while self.fixed_accumulator >= fixed_delta {
                 self.game.fixed_update(
@@ -172,22 +332,36 @@ impl<G: Game> State<G> {
                     &mut self.physics_3d,
                     fixed_delta,
                 );
-                self.scene.fixed_update(fixed_delta);
+                core::input::with_current_input(&self.input, || {
+                    self.scene.fixed_update(fixed_delta)
+                });
                 self.physics_2d.step(&self.scene, fixed_delta);
                 self.physics_3d.step(&self.scene, fixed_delta);
                 self.fixed_accumulator -= fixed_delta;
             }
         } else {
             self.fixed_accumulator = Duration::ZERO;
+            self.physics_3d.reset_render_interpolation();
         }
 
+        if let Some(requested) = core::input::take_cursor_lock_request() {
+            self.cursor_lock_requested = requested;
+        }
+        if self.game.simulation_state() == SimulationState::Stopped {
+            self.cursor_lock_requested = false;
+        }
+        self.sync_cursor_lock();
         self.input.clear_frame_state();
-        self.renderer.render_with_egui_and_viewport(
-            &self.scene,
-            &self.egui_context,
-            egui_output,
-            viewport_rect,
-        )
+        if self.game.simulation_state() == SimulationState::Running {
+            let fixed_delta = Duration::from_secs_f64(1.0 / self.settings.fixed_update_hz as f64);
+            self.physics_3d.apply_render_interpolation(
+                (self.fixed_accumulator.as_secs_f64() / fixed_delta.as_secs_f64()) as f32,
+            );
+        }
+        let result = self.renderer
+            .render_with_egui(&self.scene, &self.egui_context, egui_output);
+        self.physics_3d.clear_render_interpolation();
+        result
     }
 
     fn process_window_commands(&mut self) {
@@ -245,40 +419,47 @@ impl<G: Game> State<G> {
                     path,
                     excluded_objects,
                 } => (
-                    "Scene saved".to_string(),
+                    format!("Saved scene '{}'", path.display()),
                     self.scene
                         .save_excluding_objects(path, &excluded_objects)
-                        .map_err(|error| error.to_string()),
+                        .map_err(|error| format!("{error:#}")),
                     false,
                 ),
                 EditorCommand::SaveSceneExcludingRoots {
                     path,
                     excluded_roots,
-                } => (
-                    "Scene saved".to_string(),
-                    self.scene
-                        .save_excluding_roots(path, &excluded_roots)
-                        .map_err(|error| error.to_string()),
+                } => {
+                    let result = self.scene
+                        .save_excluding_roots(&path, &excluded_roots)
+                        .map_err(|error| format!("{error:#}"));
+                    if result.is_ok() {
+                        self.game.editor_scene_saved(&self.scene, &path);
+                    }
+                    (format!("Saved scene '{}'", path.display()), result, false)
+                }
+                EditorCommand::SaveObjectScene { path, object } => (
+                    format!("Saved object scene '{}'", path.display()),
+                    self.scene.save_object(&object, &path).map_err(|error| format!("{error:#}")),
                     false,
                 ),
                 EditorCommand::LoadScene {
                     path,
                     preserved_roots,
                 } => {
+                    let message = format!("Loaded scene '{}'", path.display());
                     #[cfg(not(target_arch = "wasm32"))]
-                    let result =
-                        pollster::block_on(self.scene.load_from_path(path, &self.renderer))
+                    let result = {
+                        let mut loaded = Scene::new();
+                        pollster::block_on(loaded.load_from_path(path, &self.renderer))
                             .and_then(|()| {
-                                for root in preserved_roots {
-                                    if !self.scene.add_root(root) {
-                                        anyhow::bail!(
-                                            "Could not restore a preserved editor object"
-                                        );
-                                    }
+                                if !loaded.add_roots(preserved_roots) {
+                                    anyhow::bail!("Could not restore a preserved editor object");
                                 }
+                                self.scene = loaded;
                                 Ok(())
                             })
-                            .map_err(|error: anyhow::Error| error.to_string());
+                            .map_err(|error: anyhow::Error| format!("{error:#}"))
+                    };
 
                     #[cfg(target_arch = "wasm32")]
                     let result: Result<(), String> = Err(
@@ -287,21 +468,37 @@ impl<G: Game> State<G> {
                     );
 
                     if result.is_ok() {
+                        if self.has_project_settings {
+                            rebase_scene_chunks(&self.scene, &self.settings);
+                        }
                         self.physics_2d = PhysicsWorld2D::new();
                         self.physics_3d = PhysicsWorld3D::new();
+                        self.physics_2d.set_gravity(self.settings.gravity_2d);
+                        self.physics_3d.set_gravity(self.settings.gravity_3d);
                         self.fixed_accumulator = Duration::ZERO;
                     }
-                    ("Scene loaded".to_string(), result, true)
+                    (message, result, true)
                 }
-                EditorCommand::RestoreScene {
-                    serialized,
-                    preserved_roots,
-                } => {
+                command @ (EditorCommand::RestoreScene { .. }
+                | EditorCommand::RestoreSceneAtSource { .. }) => {
+                    let (serialized, preserved_roots, source_path, source_is_local, message) =
+                        match command {
+                            EditorCommand::RestoreScene { serialized, preserved_roots } => (
+                                serialized, preserved_roots, self.scene.source_path().map(PathBuf::from),
+                                self.scene.source_is_local(), "Scene restored",
+                            ),
+                            EditorCommand::RestoreSceneAtSource {
+                                serialized, preserved_roots, source_path, source_is_local,
+                            } => (serialized, preserved_roots, source_path, source_is_local, "Previous scene restored"),
+                            _ => unreachable!(),
+                        };
                     #[cfg(not(target_arch = "wasm32"))]
-                    let result = pollster::block_on(self.scene.restore_from_ron(
+                    let result = pollster::block_on(self.scene.restore_from_ron_at_source(
                         &serialized,
                         &self.renderer,
                         preserved_roots,
+                        source_path,
+                        source_is_local,
                     ))
                     .map_err(|error| error.to_string());
 
@@ -312,11 +509,16 @@ impl<G: Game> State<G> {
                     );
 
                     if result.is_ok() {
+                        if self.has_project_settings {
+                            rebase_scene_chunks(&self.scene, &self.settings);
+                        }
                         self.physics_2d = PhysicsWorld2D::new();
                         self.physics_3d = PhysicsWorld3D::new();
+                        self.physics_2d.set_gravity(self.settings.gravity_2d);
+                        self.physics_3d.set_gravity(self.settings.gravity_3d);
                         self.fixed_accumulator = Duration::ZERO;
                     }
-                    ("Scene restored".to_string(), result, true)
+                    (message.to_string(), result, true)
                 }
                 EditorCommand::CreateObject {
                     mut parent,
@@ -416,6 +618,16 @@ impl<G: Game> State<G> {
 
                     ("Prefab instantiated".to_string(), result, true)
                 }
+                EditorCommand::MakePrefabLocal { instance } => {
+                    let result = self.scene.make_prefab_local(&instance)
+                        .map(|objects| {
+                            if let Some(first) = objects.first() {
+                                self.game.editor_object_created(first);
+                            }
+                        })
+                        .map_err(|error| error.to_string());
+                    ("Scene made local; references to the former scene wrapper must be reassigned".to_owned(), result, true)
+                }
                 EditorCommand::ReparentObject { object, new_parent } => {
                     let result = if self.scene.reparent_object(&object, new_parent.as_ref()) {
                         Ok(())
@@ -437,6 +649,9 @@ impl<G: Game> State<G> {
                                 !self.renderer.wireframe_overlay_enabled(),
                             )
                         }
+                        RenderMode::Gizmos => self
+                            .renderer
+                            .set_gizmos_enabled(!self.renderer.gizmos_enabled()),
                     }
                     ("Render mode updated".to_string(), Ok(()), false)
                 }
@@ -444,16 +659,26 @@ impl<G: Game> State<G> {
                     chunk_size_2d,
                     chunk_size_3d,
                 } => {
-                    core::transform::set_chunk_sizes(chunk_size_2d, chunk_size_3d);
-                    for object in self.scene.descendants() {
-                        if let Some(mut transform) = object.get_component_mut::<Transform2D>() {
-                            transform.set_chunk_size(chunk_size_2d);
-                        }
-                        if let Some(mut transform) = object.get_component_mut::<Transform3D>() {
-                            transform.set_chunk_size(chunk_size_3d);
-                        }
+                    let mut settings = self.settings.clone();
+                    settings.chunk_size_2d = chunk_size_2d;
+                    settings.chunk_size_3d = chunk_size_3d;
+                    if let Err(error) = settings.validate() {
+                        (
+                            "Game settings updated".to_string(),
+                            Err(error.to_string()),
+                            false,
+                        )
+                    } else {
+                        core::transform::set_chunk_sizes(chunk_size_2d, chunk_size_3d);
+                        rebase_scene_chunks(&self.scene, &settings);
+                        self.settings = settings;
+                        self.game.project_settings_changed(&self.settings);
+                        ("Game settings updated".to_string(), Ok(()), true)
                     }
-                    ("Game settings updated".to_string(), Ok(()), true)
+                }
+                EditorCommand::SetProjectSettings(settings) => {
+                    let result = self.apply_project_settings(settings, ProjectSettings::FILE_NAME);
+                    ("Game settings updated".to_string(), result, true)
                 }
             };
             if changes_scene && result.is_ok() {
@@ -469,6 +694,65 @@ impl<G: Game> State<G> {
         if scene_changed {
             self.game.scene_changed(&self.scene);
         }
+    }
+
+    fn apply_project_settings(
+        &mut self,
+        settings: ProjectSettings,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        settings.validate().map_err(|error| error.to_string())?;
+        if !self.renderer.supports_anti_aliasing(settings.anti_aliasing) {
+            return Err(format!(
+                "Unsupported anti-aliasing mode: {:?}",
+                settings.anti_aliasing
+            ));
+        }
+        if settings.anti_aliasing == core::render::AntiAliasing::Taa {
+            use core::components::{
+                ui::viewport_ui_frame,
+                viewport::{Viewport, ViewportScene},
+            };
+            let rects = viewport_ui_frame(&self.egui_context).rects;
+            let viewports = self
+                .scene
+                .descendants()
+                .filter(|object| {
+                    object
+                        .component_status::<Viewport>()
+                        .is_some_and(|status| status.is_active())
+                        && object
+                            .get_component::<Viewport>()
+                            .and_then(|viewport| {
+                                viewport.target().and_then(|target| target.resolve(object))
+                            })
+                            .is_some_and(|target| rects.contains_key(&target.identity()))
+                })
+                .collect::<Vec<_>>();
+            let scene_wide = viewports.iter().any(|object| {
+                object
+                    .component_status::<ViewportScene>()
+                    .is_some_and(|status| status.is_active())
+            });
+            if !scene_wide && viewports.len() > 1 {
+                return Err("TAA supports only one active viewport.".to_owned());
+            }
+        }
+        settings.save(path).map_err(|error| format!("{error:#}"))?;
+        self.renderer
+            .set_anti_aliasing(settings.anti_aliasing)
+            .map_err(|error| error.to_string())?;
+        self.renderer
+            .set_chunk_render_distance(settings.chunk_render_distance);
+        self.physics_2d.set_gravity(settings.gravity_2d);
+        self.physics_3d.set_gravity(settings.gravity_3d);
+        core::transform::set_chunk_sizes(settings.chunk_size_2d, settings.chunk_size_3d);
+        rebase_scene_chunks(&self.scene, &settings);
+        self.fixed_accumulator = Duration::ZERO;
+        self.settings = settings;
+        self.has_project_settings = true;
+        self.game.project_settings_changed(&self.settings);
+        Ok(())
     }
 
     fn load_mesh_asset(
@@ -550,33 +834,44 @@ struct App<G: Game> {
     game: Option<G>,
     state: Option<State<G>>,
     error: Option<anyhow::Error>,
+    settings: ProjectSettings,
+    has_project_settings: bool,
 }
 
 impl<G: Game> App<G> {
     #[cfg(not(target_arch = "wasm32"))]
-    fn new(game: G) -> Self {
+    fn new(game: G, settings: ProjectSettings, has_project_settings: bool) -> Self {
         Self {
             game: Some(game),
             state: None,
             error: None,
+            settings,
+            has_project_settings,
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn new(game: G, event_loop: &EventLoop<EngineEvent<G>>) -> Self {
+    fn new(
+        game: G,
+        settings: ProjectSettings,
+        has_project_settings: bool,
+        event_loop: &EventLoop<EngineEvent<G>>,
+    ) -> Self {
         Self {
             proxy: Some(event_loop.create_proxy()),
             game: Some(game),
             state: None,
             error: None,
+            settings,
+            has_project_settings,
         }
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Option<Arc<Window>> {
         #[allow(unused_mut)]
-        let mut attributes = Window::default_attributes();
+        let mut attributes = Window::default_attributes().with_title(G::WINDOW_TITLE);
 
-        let settings = G::DEFAULT_WINDOW_SETTINGS;
+        let settings = self.settings.window;
         if !settings.is_valid() {
             self.error = Some(anyhow!(
                 "Invalid initial window size {}x{}",
@@ -644,6 +939,7 @@ impl<G: Game> ApplicationHandler<EngineEvent<G>> for App<G> {
         if self.state.is_some() {
             return;
         }
+
         let Some(window) = self.create_window(event_loop) else {
             return;
         };
@@ -654,7 +950,12 @@ impl<G: Game> ApplicationHandler<EngineEvent<G>> for App<G> {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        match pollster::block_on(State::new(window, game)) {
+        match pollster::block_on(State::new(
+            window,
+            game,
+            self.settings.clone(),
+            self.has_project_settings,
+        )) {
             Ok(state) => self.state = Some(state),
             Err(error) => {
                 self.error = Some(error);
@@ -664,8 +965,10 @@ impl<G: Game> ApplicationHandler<EngineEvent<G>> for App<G> {
 
         #[cfg(target_arch = "wasm32")]
         if let Some(proxy) = self.proxy.take() {
+            let settings = self.settings.clone();
+            let has_project_settings = self.has_project_settings;
             wasm_bindgen_futures::spawn_local(async move {
-                let event = match State::new(window, game).await {
+                let event = match State::new(window, game, settings, has_project_settings).await {
                     Ok(state) => EngineEvent::Ready(state),
                     Err(error) => EngineEvent::Failed(error.to_string()),
                 };
@@ -701,24 +1004,84 @@ impl<G: Game> ApplicationHandler<EngineEvent<G>> for App<G> {
             return;
         };
         let egui_response = state.egui_state.on_window_event(&state.window, &event);
-        if !egui_response.consumed {
+        let viewport_pointer = state.game.simulation_state() == SimulationState::Running
+            && !state.egui_context.egui_is_using_pointer()
+            && state.input.cursor_position().is_some_and(|position| {
+                let scale = f64::from(state.egui_context.pixels_per_point());
+                let position = egui::pos2((position.x / scale) as f32, (position.y / scale) as f32);
+                core::components::ui::viewport_ui_frame(&state.egui_context)
+                    .rects
+                    .values()
+                    .any(|rect| rect.contains(position))
+            });
+        let forward_consumed = match &event {
+            WindowEvent::CursorMoved { .. } | WindowEvent::Focused(false) => true,
+            WindowEvent::MouseInput {
+                state: winit::event::ElementState::Released,
+                button,
+                ..
+            } => state.input.is_mouse_button_pressed(*button),
+            WindowEvent::MouseInput {
+                button: winit::event::MouseButton::Right,
+                ..
+            } => viewport_pointer,
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == winit::event::ElementState::Released =>
+            {
+                matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(key) if state.input.is_key_pressed(key))
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(KeyCode::F5 | KeyCode::F8))
+            }
+            _ => false,
+        };
+        if !egui_response.consumed || forward_consumed {
             state.input.process_window_event(&event);
         }
         if state.input.was_key_just_pressed(KeyCode::Escape) {
-            event_loop.exit();
+            if state.game.request_close() {
+                event_loop.exit();
+            } else {
+                state.sync_cursor_lock();
+                state.window.request_redraw();
+            }
             return;
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if state.game.request_close() {
+                    event_loop.exit();
+                } else {
+                    state.sync_cursor_lock();
+                    state.window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                state.window_focused = focused;
+                state.sync_cursor_lock();
+            }
             WindowEvent::Resized(size) => state.resize(size.width, size.height),
             WindowEvent::RedrawRequested => {
                 if let Err(error) = state.update_and_render() {
                     self.error = Some(error);
                     event_loop.exit();
+                } else if state.game.should_quit() {
+                    event_loop.exit();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let (Some(state), DeviceEvent::MouseMotion { delta }) = (&mut self.state, event) {
+            state.input.process_raw_mouse_motion(delta);
         }
     }
 

@@ -4,7 +4,9 @@ use std::{
     time::Duration,
 };
 
-use crate::core::scene::{ComponentField, ComponentFieldKind, ComponentType};
+use crate::core::scene::{
+    ComponentField, ComponentFieldKind, ComponentType, Object, ObjectReference,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use libloading::Library;
@@ -14,13 +16,47 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     cell::RefCell,
     ffi::CStr,
+    rc::Rc,
     str,
     sync::{Arc, atomic::Ordering},
 };
 
-pub const SCRIPT_RUNTIME_ABI_VERSION: u32 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::core::events::ConnectionGroup;
 
-pub trait ScriptComponent: Any {
+pub const SCRIPT_RUNTIME_ABI_VERSION: u32 = 4;
+
+#[doc(hidden)]
+// A per-library inlined copy would not identify the shared engine instance.
+#[inline(never)]
+pub extern "C" fn engine_identity() -> usize {
+    engine_identity as *const () as usize
+}
+
+#[doc(hidden)]
+pub fn run_script_lifecycle(name: &str, callback: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic");
+        log::error!("Script {name} panicked: {message}");
+    }
+}
+
+#[doc(hidden)]
+pub trait ScriptAnyMut {
+    fn script_as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+impl<T: Any> ScriptAnyMut for T {
+    fn script_as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub trait ScriptComponent: Any + ScriptAnyMut {
     fn as_any(&self) -> &dyn Any;
 
     fn required_components(&self) -> Vec<ComponentType> {
@@ -35,11 +71,11 @@ pub trait ScriptComponent: Any {
         Vec::new()
     }
 
-    fn start(&mut self, _context: &mut ScriptContext<'_>) {}
+    fn start(&mut self, _object: &Object) {}
 
-    fn update(&mut self, _context: &mut ScriptContext<'_>, _delta: Duration) {}
+    fn update(&mut self, _object: &Object, _delta: Duration) {}
 
-    fn fixed_update(&mut self, _context: &mut ScriptContext<'_>, _delta: Duration) {}
+    fn fixed_update(&mut self, _object: &Object, _delta: Duration) {}
 }
 
 #[repr(C)]
@@ -66,6 +102,11 @@ impl ScriptComponentHandle {
     pub unsafe fn component_mut<'a>(self) -> Option<&'a mut dyn ScriptComponent> {
         let allocation = unsafe { self.instance.cast::<ScriptComponentAllocation>().as_mut()? };
         Some(allocation.component.as_mut())
+    }
+
+    unsafe fn component_ref<'a>(self) -> Option<&'a dyn ScriptComponent> {
+        let allocation = unsafe { self.instance.cast::<ScriptComponentAllocation>().as_ref()? };
+        Some(allocation.component.as_ref())
     }
 }
 
@@ -169,59 +210,12 @@ pub struct ScriptEditorField {
 pub type ScriptEditorFieldCallback = unsafe extern "C" fn(*mut c_void, ScriptEditorField) -> bool;
 pub type ScriptComponentTypeCallback = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ScriptHostApi {
-    pub translate_position_3d: unsafe extern "C" fn(*mut c_void, f32, f32, f32) -> bool,
-    pub position_3d: unsafe extern "C" fn(*mut c_void, *mut f32, *mut f32, *mut f32) -> bool,
-    pub set_position_3d: unsafe extern "C" fn(*mut c_void, f32, f32, f32) -> bool,
-    pub log: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-}
-
-pub struct ScriptContext<'a> {
-    api: &'a ScriptHostApi,
-    context: *mut c_void,
-}
-
-impl ScriptContext<'_> {
-    pub fn translate_position_3d(&mut self, offset: [f32; 3]) -> bool {
-        unsafe { (self.api.translate_position_3d)(self.context, offset[0], offset[1], offset[2]) }
-    }
-
-    pub fn position_3d(&mut self) -> Option<[f32; 3]> {
-        let mut position = [0.0; 3];
-        let found = unsafe {
-            (self.api.position_3d)(
-                self.context,
-                &mut position[0],
-                &mut position[1],
-                &mut position[2],
-            )
-        };
-        found.then_some(position)
-    }
-
-    pub fn set_position_3d(&mut self, position: [f32; 3]) -> bool {
-        unsafe { (self.api.set_position_3d)(self.context, position[0], position[1], position[2]) }
-    }
-
-    pub fn log(&mut self, message: &str) {
-        unsafe { (self.api.log)(self.context, message.as_ptr(), message.len()) };
-    }
-}
-
-#[doc(hidden)]
-pub fn script_context<'a>(api: &'a ScriptHostApi, context: *mut c_void) -> ScriptContext<'a> {
-    ScriptContext { api, context }
-}
-
 #[doc(hidden)]
 pub fn visit_script_fields(
     component: &mut dyn ScriptComponent,
     context: *mut c_void,
     callback: ScriptEditorFieldCallback,
 ) -> usize {
-    let mut unsupported = 0;
     for field in component.editor_fields() {
         let mut descriptor = ScriptEditorField {
             name: field.name.as_ptr(),
@@ -289,12 +283,26 @@ pub fn visit_script_fields(
                     descriptor.range_max = f64::from(max);
                 }
             }
-            ComponentFieldKind::Text(_)
+            ComponentFieldKind::Object {
+                value,
+                viewport_widget_only,
+            } => {
+                descriptor.kind = 9;
+                descriptor.value = (value as *mut Option<ObjectReference>).cast();
+                descriptor.value_count = usize::from(viewport_widget_only);
+            }
+            kind @ (ComponentFieldKind::Text(_)
             | ComponentFieldKind::OptionalText(_)
             | ComponentFieldKind::Choice { .. }
             | ComponentFieldKind::Custom(_)
-            | ComponentFieldKind::CustomWithChange(_) => {
-                unsupported += 1;
+            | ComponentFieldKind::CustomWithChange(_)) => {
+                let mut field = Some(ComponentField {
+                    name: field.name,
+                    kind,
+                });
+                descriptor.kind = 10;
+                descriptor.value = (&mut field as *mut Option<ComponentField<'_>>).cast();
+                unsafe { callback(context, descriptor) };
                 continue;
             }
         }
@@ -302,7 +310,7 @@ pub fn visit_script_fields(
             continue;
         }
     }
-    unsupported
+    0
 }
 
 #[doc(hidden)]
@@ -321,6 +329,7 @@ pub fn visit_script_component_types(
 #[derive(Clone, Copy)]
 pub struct ScriptRuntimeApi {
     pub abi_version: u32,
+    pub engine_identity: extern "C" fn() -> usize,
     pub component_count: usize,
     pub descriptor: unsafe extern "C" fn(usize) -> ScriptDescriptor,
     pub create_component: unsafe extern "C" fn(usize) -> ScriptComponentResult,
@@ -329,12 +338,9 @@ pub struct ScriptRuntimeApi {
         unsafe extern "C" fn(usize, ScriptComponentHandle) -> ScriptBufferResult,
     pub deserialize_component:
         unsafe extern "C" fn(usize, *const u8, usize) -> ScriptComponentResult,
-    pub start:
-        unsafe extern "C" fn(usize, ScriptComponentHandle, *const ScriptHostApi, *mut c_void),
-    pub update:
-        unsafe extern "C" fn(usize, ScriptComponentHandle, *const ScriptHostApi, *mut c_void, f64),
-    pub fixed_update:
-        unsafe extern "C" fn(usize, ScriptComponentHandle, *const ScriptHostApi, *mut c_void, f64),
+    pub start: unsafe extern "C" fn(usize, ScriptComponentHandle, *const Object),
+    pub update: unsafe extern "C" fn(usize, ScriptComponentHandle, *const Object, f64),
+    pub fixed_update: unsafe extern "C" fn(usize, ScriptComponentHandle, *const Object, f64),
     pub draw_fields: unsafe extern "C" fn(
         usize,
         ScriptComponentHandle,
@@ -415,74 +421,6 @@ pub unsafe extern "C" fn free_runtime_buffer(data: *mut u8, length: usize, capac
     }
 }
 
-unsafe extern "C" fn host_translate_position_3d(
-    context: *mut c_void,
-    x: f32,
-    y: f32,
-    z: f32,
-) -> bool {
-    let Some(object) = (unsafe { context.cast::<crate::core::scene::Object>().as_ref() }) else {
-        return false;
-    };
-    let Some(mut transform) = object.get_component_mut::<crate::core::transform::Transform3D>()
-    else {
-        return false;
-    };
-    transform.translate_position(cgmath::Vector3::new(x, y, z));
-    true
-}
-
-unsafe extern "C" fn host_position_3d(
-    context: *mut c_void,
-    x: *mut f32,
-    y: *mut f32,
-    z: *mut f32,
-) -> bool {
-    let (Some(object), Some(x), Some(y), Some(z)) = (
-        unsafe { context.cast::<crate::core::scene::Object>().as_ref() },
-        unsafe { x.as_mut() },
-        unsafe { y.as_mut() },
-        unsafe { z.as_mut() },
-    ) else {
-        return false;
-    };
-    let Some(transform) = object.get_component::<crate::core::transform::Transform3D>() else {
-        return false;
-    };
-    let position = transform.position();
-    *x = position.x;
-    *y = position.y;
-    *z = position.z;
-    true
-}
-
-unsafe extern "C" fn host_set_position_3d(context: *mut c_void, x: f32, y: f32, z: f32) -> bool {
-    let Some(object) = (unsafe { context.cast::<crate::core::scene::Object>().as_ref() }) else {
-        return false;
-    };
-    let Some(mut transform) = object.get_component_mut::<crate::core::transform::Transform3D>()
-    else {
-        return false;
-    };
-    transform.override_position(cgmath::Vector3::new(x, y, z));
-    true
-}
-
-unsafe extern "C" fn host_log(_context: *mut c_void, message: *const u8, length: usize) {
-    if message.is_null() {
-        return;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(message, length) };
-    log::info!("Script: {}", String::from_utf8_lossy(bytes));
-}
-
-static SCRIPT_HOST_API: ScriptHostApi = ScriptHostApi {
-    translate_position_3d: host_translate_position_3d,
-    position_3d: host_position_3d,
-    set_position_3d: host_set_position_3d,
-    log: host_log,
-};
-
 #[cfg(not(target_arch = "wasm32"))]
 struct RuntimeScript {
     name: String,
@@ -502,13 +440,16 @@ struct LoadedScripts {
 struct LoadedLibrary {
     library: Option<Library>,
     path: std::path::PathBuf,
+    remove_on_drop: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LoadedLibrary {
     fn drop(&mut self) {
         drop(self.library.take());
-        if let Err(error) = std::fs::remove_file(&self.path) {
+        if self.remove_on_drop
+            && let Err(error) = std::fs::remove_file(&self.path)
+        {
             if error.kind() != std::io::ErrorKind::NotFound {
                 log::warn!(
                     "Could not remove staged script library '{}': {error}",
@@ -522,6 +463,30 @@ impl Drop for LoadedLibrary {
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static ACTIVE_SCRIPTS: RefCell<Option<Arc<LoadedScripts>>> = const { RefCell::new(None) };
+    static SCRIPT_CONNECTIONS: RefCell<Option<Rc<RefCell<ConnectionGroup>>>> = const { RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn current_script_connections() -> Option<Rc<RefCell<ConnectionGroup>>> {
+    SCRIPT_CONNECTIONS.with(|current| current.borrow().clone())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_script_connections<T>(
+    connections: &Rc<RefCell<ConnectionGroup>>,
+    callback: impl FnOnce() -> T,
+) -> T {
+    struct RestoreConnections(Option<Rc<RefCell<ConnectionGroup>>>);
+
+    impl Drop for RestoreConnections {
+        fn drop(&mut self) {
+            SCRIPT_CONNECTIONS.with(|current| *current.borrow_mut() = self.0.take());
+        }
+    }
+
+    let previous = SCRIPT_CONNECTIONS.with(|current| current.replace(Some(Rc::clone(connections))));
+    let _restore = RestoreConnections(previous);
+    callback()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -535,11 +500,14 @@ pub(crate) struct RuntimeScriptComponent {
     script_id: &'static str,
     display_name: String,
     last_reload_error: Option<(u64, String)>,
+    connections: Rc<RefCell<ConnectionGroup>>,
+    started: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for RuntimeScriptComponent {
     fn drop(&mut self) {
+        self.connections.borrow_mut().disconnect_all();
         unsafe { (self.registry.api.destroy_component)(self.script_index, self.handle) };
     }
 }
@@ -568,52 +536,47 @@ impl crate::core::scene::Component for RuntimeScriptComponent {
     }
 
     fn start(&mut self, object: &crate::core::scene::Object) {
-        self.refresh_to_latest();
-        unsafe {
-            (self.registry.api.start)(
-                self.script_index,
-                self.handle,
-                &SCRIPT_HOST_API,
-                (object as *const crate::core::scene::Object)
-                    .cast_mut()
-                    .cast(),
-            )
-        };
+        self.refresh_to_latest(object);
+        self.invoke_start(object);
     }
 
     fn update(&mut self, object: &crate::core::scene::Object, delta: Duration) {
-        self.refresh_to_latest();
-        unsafe {
-            (self.registry.api.update)(
-                self.script_index,
-                self.handle,
-                &SCRIPT_HOST_API,
-                (object as *const crate::core::scene::Object)
-                    .cast_mut()
-                    .cast(),
-                delta.as_secs_f64(),
-            )
-        };
+        self.refresh_to_latest(object);
+        with_script_connections(&self.connections, || unsafe {
+            (self.registry.api.update)(self.script_index, self.handle, object, delta.as_secs_f64())
+        });
     }
 
     fn fixed_update(&mut self, object: &crate::core::scene::Object, delta: Duration) {
-        self.refresh_to_latest();
-        unsafe {
+        self.refresh_to_latest(object);
+        with_script_connections(&self.connections, || unsafe {
             (self.registry.api.fixed_update)(
                 self.script_index,
                 self.handle,
-                &SCRIPT_HOST_API,
-                (object as *const crate::core::scene::Object)
-                    .cast_mut()
-                    .cast(),
+                object,
                 delta.as_secs_f64(),
             )
-        };
+        });
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RuntimeScriptComponent {
+    pub(crate) fn script_ref(&self) -> Option<&dyn Any> {
+        unsafe { self.handle.component_ref() }.map(ScriptComponent::as_any)
+    }
+
+    pub(crate) fn script_mut(&mut self) -> Option<&mut dyn Any> {
+        unsafe { self.handle.component_mut() }.map(ScriptAnyMut::script_as_any_mut)
+    }
+
+    fn invoke_start(&mut self, object: &Object) {
+        self.started = true;
+        with_script_connections(&self.connections, || unsafe {
+            (self.registry.api.start)(self.script_index, self.handle, object)
+        });
+    }
+
     fn component_type_list(&self, required: bool) -> Vec<ComponentType> {
         let mut type_names = TypeNameList {
             names: Vec::new(),
@@ -643,7 +606,7 @@ impl RuntimeScriptComponent {
                 self.registry
                     .scripts
                     .iter()
-                    .find(|script| script.rust_type_name == name)
+                    .find(|script| script.rust_type_name == name || script.id == name)
                     .map_or_else(
                         || ComponentType::named(Box::leak(name.into_boxed_str())),
                         |script| ComponentType::script(script.id),
@@ -652,7 +615,7 @@ impl RuntimeScriptComponent {
             .collect()
     }
 
-    fn refresh_to_latest(&mut self) {
+    fn refresh_to_latest(&mut self, object: &Object) {
         let Some(latest) = active_scripts() else {
             return;
         };
@@ -679,12 +642,17 @@ impl RuntimeScriptComponent {
         };
         match latest.deserialize_component(script_index, state.as_bytes()) {
             Ok(handle) => {
+                self.connections.borrow_mut().disconnect_all();
+                self.connections = Rc::new(RefCell::new(ConnectionGroup::new()));
                 unsafe { (self.registry.api.destroy_component)(self.script_index, self.handle) };
                 self.handle = handle;
                 self.registry = latest;
                 self.script_index = script_index;
                 self.display_name = script_name;
                 self.last_reload_error = None;
+                if self.started {
+                    self.invoke_start(object);
+                }
             }
             Err(error) => self.log_reload_error(latest.generation, error),
         }
@@ -719,9 +687,16 @@ impl RuntimeScriptComponent {
         &self.display_name
     }
 
-    pub(crate) fn draw_fields(&mut self, ui: &mut egui::Ui) -> usize {
+    pub(crate) fn draw_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        owner: &ObjectReference,
+        options: &[crate::core::components::ui::component_properties::ObjectPickerOption],
+    ) -> usize {
         let mut field_context = ScriptFieldUiContext {
             ui: ui as *mut egui::Ui,
+            owner,
+            options,
             unsupported: 0,
         };
         let unsupported = unsafe {
@@ -796,8 +771,10 @@ unsafe extern "C" fn collect_component_type_name(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct ScriptFieldUiContext {
+struct ScriptFieldUiContext<'a> {
     ui: *mut egui::Ui,
+    owner: &'a ObjectReference,
+    options: &'a [crate::core::components::ui::component_properties::ObjectPickerOption],
     unsupported: usize,
 }
 
@@ -862,6 +839,35 @@ unsafe extern "C" fn draw_script_field(context: *mut c_void, field: ScriptEditor
         }
         4..=7 => draw_script_vector_field(ui, &name, field),
         8 => draw_script_float_array(ui, &name, field),
+        9 => {
+            let Some(value) = (unsafe { field.value.cast::<Option<ObjectReference>>().as_mut() })
+            else {
+                return false;
+            };
+            crate::core::components::ui::component_properties::draw_object_picker(
+                ui,
+                &name,
+                value,
+                field.value_count != 0,
+                context.owner,
+                context.options,
+            )
+        }
+        10 => {
+            let Some(field) =
+                (unsafe { field.value.cast::<Option<ComponentField<'_>>>().as_mut() })
+                    .and_then(Option::take)
+            else {
+                context.unsupported += 1;
+                return false;
+            };
+            crate::core::components::ui::component_properties::draw_component_field(
+                ui,
+                field,
+                context.owner,
+                context.options,
+            )
+        }
         _ => {
             context.unsupported += 1;
             false
@@ -950,6 +956,53 @@ pub fn component_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Checks that existing scene scripts can be restored by the currently loaded library.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_scene_scripts(scene: &crate::core::scene::Scene) -> Result<(), String> {
+    let registry =
+        active_scripts().ok_or_else(|| "No compiled script library is loaded.".to_owned())?;
+    for object in scene.descendants() {
+        let object_name = object.name();
+        let mut failure = None;
+        object.for_each_component_mut(|component| {
+            if failure.is_some() {
+                return;
+            }
+            let Some(script) = component.as_any().downcast_ref::<RuntimeScriptComponent>() else {
+                return;
+            };
+            if Arc::ptr_eq(&script.registry, &registry) {
+                return;
+            }
+            let result = (|| {
+                let index = registry
+                    .scripts
+                    .iter()
+                    .position(|candidate| candidate.id == script.script_id)
+                    .ok_or_else(|| {
+                        format!("Script '{}' is no longer available.", script.script_id)
+                    })?;
+                let state = script.serialize_state()?;
+                let handle = registry.deserialize_component(index, state.as_bytes())?;
+                unsafe { (registry.api.destroy_component)(index, handle) };
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = result {
+                failure = Some(format!("Cannot reload script on '{object_name}': {error}"));
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn validate_scene_scripts(_scene: &crate::core::scene::Scene) -> Result<(), String> {
+    Err("Runtime Rust script loading is unavailable in the browser.".to_owned())
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn component_names() -> Vec<String> {
     Vec::new()
@@ -978,7 +1031,47 @@ pub fn create_component(
         script_id: script.id,
         display_name: script.name.clone(),
         last_reload_error: None,
+        connections: Rc::new(RefCell::new(ConnectionGroup::new())),
+        started: false,
     })))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wrap_script_component<C: ScriptComponent>(
+    component: C,
+) -> Result<Box<dyn crate::core::scene::Component>, String> {
+    let registry = active_scripts().ok_or("No script library is loaded")?;
+    let (index, script) = registry
+        .scripts
+        .iter()
+        .enumerate()
+        .find(|(_, script)| script.rust_type_name == std::any::type_name::<C>())
+        .ok_or_else(|| {
+            format!(
+                "Script component '{}' is not registered",
+                std::any::type_name::<C>()
+            )
+        })?;
+    let probe = registry.create_component(index)?;
+    let matches =
+        unsafe { probe.component_ref() }.is_some_and(|instance| instance.as_any().is::<C>());
+    unsafe { (registry.api.destroy_component)(index, probe) };
+    if !matches {
+        return Err(format!(
+            "Script component '{}' belongs to a different library version",
+            script.name
+        ));
+    }
+    Ok(Box::new(RuntimeScriptComponent {
+        handle: ScriptComponentHandle::from_component(Box::new(component)),
+        registry: Arc::clone(&registry),
+        script_index: index,
+        script_id: script.id,
+        display_name: script.name.clone(),
+        last_reload_error: None,
+        connections: Rc::new(RefCell::new(ConnectionGroup::new())),
+        started: false,
+    }))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -991,6 +1084,15 @@ pub fn create_component(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_latest(project_root: &std::path::Path) -> Result<usize, String> {
     let library_path = built_library_path(project_root);
+    load_library(project_root, &library_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn load_library(
+    project_root: &std::path::Path,
+    library_path: &std::path::Path,
+) -> Result<usize, String> {
     if !library_path.is_file() {
         return Err(format!(
             "The compiled script library was not found at '{}'.",
@@ -1014,21 +1116,43 @@ pub fn load_latest(project_root: &std::path::Path) -> Result<usize, String> {
         )
     })?;
 
+    load_library_file(loaded_path, library_id, true)
+}
+
+/// Loads a packaged script library without modifying or deleting the bundled file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_bundled_library(library_path: &std::path::Path) -> Result<usize, String> {
+    let library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
+    load_library_file(library_path.to_path_buf(), library_id, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_library_file(
+    library_path: std::path::PathBuf,
+    library_id: u64,
+    remove_on_drop: bool,
+) -> Result<usize, String> {
     let mut loaded_library = LoadedLibrary {
         library: None,
-        path: loaded_path,
+        path: library_path,
+        remove_on_drop,
     };
     loaded_library.library = Some(
         unsafe { Library::new(&loaded_library.path) }
             .map_err(|error| format!("Could not load compiled scripts: {error}"))?,
     );
+    #[cfg(unix)]
+    if remove_on_drop {
+        std::fs::remove_file(&loaded_library.path)
+            .map_err(|error| format!("Could not remove staged script library: {error}"))?;
+    }
     let api = unsafe {
         let symbol: libloading::Symbol<unsafe extern "C" fn() -> *const ScriptRuntimeApi> =
             loaded_library
                 .library
                 .as_ref()
                 .expect("the script library was just loaded")
-                .get(b"fractal_engine_user_scripts_v1\0")
+                .get(b"fractal_engine_user_scripts_v2\0")
                 .map_err(|error| {
                     format!("Compiled scripts do not expose the runtime API: {error}")
                 })?;
@@ -1043,6 +1167,9 @@ pub fn load_latest(project_root: &std::path::Path) -> Result<usize, String> {
             "Script runtime ABI mismatch (expected {}, got {}).",
             SCRIPT_RUNTIME_ABI_VERSION, api.abi_version
         ));
+    }
+    if (api.engine_identity)() != engine_identity() {
+        return Err("Compiled scripts do not share the editor's engine library; rebuild the editor and scripts with the project's Rust flags, then restart the editor.".to_owned());
     }
 
     let mut scripts = Vec::with_capacity(api.component_count);
@@ -1070,6 +1197,8 @@ pub fn load_latest(project_root: &std::path::Path) -> Result<usize, String> {
         _library: loaded_library,
         generation: library_id + 1,
     });
+    // Script callbacks and components may outlive their originating script instance.
+    std::mem::forget(Arc::clone(&registry));
     let count = registry.scripts.len();
     ACTIVE_SCRIPTS.with(|active| *active.borrow_mut() = Some(registry));
     Ok(count)
@@ -1100,6 +1229,8 @@ fn restore_component(script_id: &str, state: &str) -> Result<RuntimeScriptCompon
         script_id,
         display_name,
         last_reload_error: None,
+        connections: Rc::new(RefCell::new(ConnectionGroup::new())),
+        started: false,
     })
 }
 
@@ -1169,6 +1300,16 @@ fn active_scripts() -> Option<Arc<LoadedScripts>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn component_type_for_rust_name(name: &str) -> Option<ComponentType> {
+    let registry = active_scripts()?;
+    registry
+        .scripts
+        .iter()
+        .find(|script| script.rust_type_name == name)
+        .map(|script| ComponentType::script(script.id))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn copy_descriptor_text(pointer: *const u8, length: usize, field: &str) -> Result<String, String> {
     if pointer.is_null() {
         return if length == 0 {
@@ -1196,9 +1337,9 @@ pub fn built_library_path(project_root: &std::path::Path) -> std::path::PathBuf 
 
 fn library_stem() -> &'static str {
     if cfg!(target_os = "windows") {
-        "engine"
+        "fractal_user_scripts"
     } else {
-        "libengine"
+        "libfractal_user_scripts"
     }
 }
 
@@ -1221,10 +1362,48 @@ pub fn compile_profile_args() -> &'static [&'static str] {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub fn compile_scripts(project_root: &std::path::Path) -> Result<String, String> {
+    let output = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--package",
+            "fractal-user-scripts",
+            "--lib",
+            "--color",
+            "never",
+        ])
+        .args(compile_profile_args())
+        .current_dir(project_root)
+        .output()
+        .map_err(|error| format!("Could not run cargo build: {error}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if output.status.success() {
+        Ok(combined)
+    } else if combined.is_empty() {
+        Err(format!("cargo build exited with {}.", output.status))
+    } else {
+        Err(combined)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{scene::Scene, transform::Transform3D};
+
+    #[test]
+    fn compiling_scripts_reports_an_invalid_project_directory() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let error = compile_scripts(&file).expect_err("a file is not a project directory");
+        assert!(error.contains("Could not run cargo build"));
+    }
 
     #[test]
     fn runtime_component_type_names_are_stable_per_script() {
@@ -1235,80 +1414,5 @@ mod tests {
         assert_eq!(first, same);
         assert_ne!(first, different);
         assert_eq!(first.name(), "gameplay.movement");
-    }
-
-    #[test]
-    fn compiled_scripts_reload_update_inspect_and_serialize() {
-        unsafe extern "C" fn record_field(context: *mut c_void, field: ScriptEditorField) -> bool {
-            let Some(fields) = (unsafe { context.cast::<Vec<(String, u32)>>().as_mut() }) else {
-                return false;
-            };
-            let name =
-                copy_descriptor_text(field.name, field.name_len, "field name").unwrap_or_default();
-            fields.push((name, field.kind));
-            false
-        }
-
-        let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let loaded_count = load_latest(project_root).expect("load the built script library");
-        assert!(loaded_count > 0);
-
-        let mut component = create_component("Move Right (Rust Example)")
-            .expect("create from the loaded script registry")
-            .expect("the sample script is registered");
-        let script = runtime_component_mut(component.as_mut()).expect("runtime component");
-        let mut fields = Vec::new();
-        unsafe {
-            (script.registry.api.draw_fields)(
-                script.script_index,
-                script.handle,
-                (&mut fields as *mut Vec<(String, u32)>).cast(),
-                record_field,
-            )
-        };
-        assert_eq!(fields, [("Speed".to_owned(), 1u32)]);
-
-        let mut scene = Scene::new();
-        let object = scene.create_object("Runtime Script");
-        object.add_boxed_component(component);
-        assert!(
-            object
-                .component_statuses()
-                .iter()
-                .any(|(_, status)| !status.is_active())
-        );
-        object.add_component(Transform3D::new());
-        assert!(
-            object
-                .component_statuses()
-                .iter()
-                .all(|(_, status)| status.is_active())
-        );
-
-        assert_eq!(
-            load_latest(project_root).expect("reload the script library"),
-            loaded_count
-        );
-        scene.update(Duration::from_millis(500));
-        assert_eq!(
-            object
-                .get_component::<Transform3D>()
-                .expect("transform remains attached")
-                .position()
-                .x,
-            0.5
-        );
-
-        let serialized = ron::ser::to_string(&scene).expect("serialize runtime script component");
-        let restored: Scene =
-            ron::de::from_str(&serialized).expect("restore runtime script component");
-        assert_eq!(
-            restored
-                .find_object("Runtime Script")
-                .expect("restored object exists")
-                .component_statuses()
-                .len(),
-            2
-        );
     }
 }

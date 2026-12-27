@@ -253,6 +253,9 @@
                 {
                     "engine.viewport": (),
                 },
+                {
+                    "engine.egui_widget": (kind: Viewport(width: 0.0, height: 0.0)),
+                },
             ],
         ),
     ],

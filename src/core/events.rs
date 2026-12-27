@@ -177,7 +177,29 @@ impl<T: 'static> Default for Signal<T> {
 }
 
 impl<T: 'static> Signal<T> {
-    pub fn connect(&self, callback: impl FnMut(&T) + 'static) -> Connection {
+    pub fn connect(&self, mut callback: impl FnMut(&T) + 'static) -> Connection {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(connections) =
+            crate::core::components::script_runtime::current_script_connections()
+        {
+            let weak = Rc::downgrade(&connections);
+            let connection = self.callbacks.connect(Box::new(move |event| {
+                if let Some(connections) = weak.upgrade() {
+                    crate::core::components::script_runtime::with_script_connections(
+                        &connections,
+                        || {
+                            crate::core::components::script_runtime::run_script_lifecycle(
+                                "signal callback",
+                                || callback(event),
+                            )
+                        },
+                    );
+                }
+            }));
+            connections.borrow_mut().add(connection.clone());
+            return connection;
+        }
+
         self.callbacks.connect(Box::new(callback))
     }
 

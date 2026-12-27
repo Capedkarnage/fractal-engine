@@ -1,5 +1,7 @@
 use crate::core::scene::{Component, ComponentField, ComponentType};
-use cgmath::{InnerSpace, Matrix3, One, Quaternion, SquareMatrix, Vector2, Vector3, Zero};
+use cgmath::{
+    InnerSpace, Matrix3, One, Quaternion, Rad, Rotation3, SquareMatrix, Vector2, Vector3, Zero,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -263,6 +265,8 @@ pub struct Transform3D {
     position: Vector3<f32>,
     rotation: Quaternion<f32>,
     scale: Vector3<f32>,
+    #[serde(skip)]
+    render_position: Option<ChunkPosition3D>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -305,6 +309,7 @@ impl From<Transform3DData> for Transform3D {
             position: data.position,
             rotation: data.rotation,
             scale: data.scale,
+            render_position: None,
         };
         transform.normalize_position();
         transform
@@ -474,6 +479,33 @@ impl Transform2D {
     }
 }
 
+/// A 3D rotation represented by a quaternion or XYZ Euler angles in radians.
+pub enum Rotation3D {
+    Quaternion(Quaternion<f32>),
+    Euler(Vector3<f32>),
+}
+
+impl From<Quaternion<f32>> for Rotation3D {
+    fn from(rotation: Quaternion<f32>) -> Self {
+        Self::Quaternion(rotation)
+    }
+}
+
+impl From<Vector3<f32>> for Rotation3D {
+    fn from(rotation: Vector3<f32>) -> Self {
+        Self::Euler(rotation)
+    }
+}
+
+impl Rotation3D {
+    fn into_quaternion(self) -> Quaternion<f32> {
+        match self {
+            Self::Quaternion(rotation) => rotation,
+            Self::Euler(rotation) => Transform3D::euler_to_quaternion(rotation),
+        }
+    }
+}
+
 impl Transform3D {
     pub fn new() -> Self {
         Self {
@@ -482,7 +514,17 @@ impl Transform3D {
             position: Vector3::zero(),
             rotation: Quaternion::one(),
             scale: Vector3::new(1.0, 1.0, 1.0),
+            render_position: None,
         }
+    }
+
+    pub(crate) fn render_position(&self) -> ChunkPosition3D {
+        self.render_position
+            .unwrap_or_else(|| ChunkPosition3D::from_3d(self))
+    }
+
+    pub(crate) fn set_render_position(&mut self, position: Option<ChunkPosition3D>) {
+        self.render_position = position;
     }
 
     pub fn chunk(&self) -> Vector3<i64> {
@@ -589,12 +631,66 @@ impl Transform3D {
         self.rotation
     }
 
-    pub fn add_rotation(&mut self, delta: Quaternion<f32>) {
-        self.rotation = (self.rotation * delta).normalize();
+    /// Returns XYZ Euler angles in radians. Equivalent orientations can have different angles.
+    pub fn rotation_euler(&self) -> Vector3<f32> {
+        Self::quaternion_to_euler(self.rotation)
     }
 
-    pub fn override_rotation(&mut self, rotation: Quaternion<f32>) {
-        self.rotation = rotation;
+    /// Applies a local rotation, accepting a quaternion or XYZ Euler angles in radians.
+    pub fn add_rotation(&mut self, delta: impl Into<Rotation3D>) {
+        self.rotation = (self.rotation * delta.into().into_quaternion()).normalize();
+    }
+
+    /// Sets the rotation from a quaternion or XYZ Euler angles in radians.
+    pub fn override_rotation(&mut self, rotation: impl Into<Rotation3D>) {
+        self.rotation = rotation.into().into_quaternion();
+    }
+
+    /// Converts XYZ Euler angles in radians to a quaternion, applying X, then Y, then Z.
+    pub fn euler_to_quaternion(rotation: Vector3<f32>) -> Quaternion<f32> {
+        (Quaternion::from_angle_z(Rad(rotation.z))
+            * Quaternion::from_angle_y(Rad(rotation.y))
+            * Quaternion::from_angle_x(Rad(rotation.x)))
+        .normalize()
+    }
+
+    /// Converts a nonzero, finite quaternion to XYZ Euler angles in radians.
+    pub fn quaternion_to_euler(rotation: Quaternion<f32>) -> Vector3<f32> {
+        let s = f64::from(rotation.s);
+        let x = f64::from(rotation.v.x);
+        let y = f64::from(rotation.v.y);
+        let z = f64::from(rotation.v.z);
+        let length = (s * s + x * x + y * y + z * z).sqrt();
+        let (s, x, y, z) = (s / length, x / length, y / length, z / length);
+        let m00 = 1.0 - 2.0 * (y * y + z * z);
+        let m10 = 2.0 * (x * y + s * z);
+        let cos_pitch = m00.hypot(m10);
+        let pitch = (2.0 * (s * y - z * x)).atan2(cos_pitch);
+        if cos_pitch < 1.0e-6 {
+            let yaw = (2.0 * (s * z - x * y)).atan2(1.0 - 2.0 * (x * x + z * z));
+            Vector3::new(0.0, pitch as f32, yaw as f32)
+        } else {
+            let roll = (2.0 * (s * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
+            Vector3::new(roll as f32, pitch as f32, m10.atan2(m00) as f32)
+        }
+    }
+
+    /// Converts XYZ Euler angles from degrees to radians.
+    pub fn euler_degrees_to_radians(rotation: Vector3<f32>) -> Vector3<f32> {
+        Vector3::new(
+            rotation.x.to_radians(),
+            rotation.y.to_radians(),
+            rotation.z.to_radians(),
+        )
+    }
+
+    /// Converts XYZ Euler angles from radians to degrees.
+    pub fn euler_radians_to_degrees(rotation: Vector3<f32>) -> Vector3<f32> {
+        Vector3::new(
+            rotation.x.to_degrees(),
+            rotation.y.to_degrees(),
+            rotation.z.to_degrees(),
+        )
     }
 
     pub fn scale(&self) -> Vector3<f32> {
@@ -613,6 +709,56 @@ impl Transform3D {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_same_rotation(expected: Quaternion<f32>, actual: Quaternion<f32>) {
+        let difference = (expected - actual)
+            .magnitude()
+            .min((expected + actual).magnitude());
+        assert!(difference < 1.0e-5, "rotation difference: {difference}");
+    }
+
+    #[test]
+    fn euler_rotations_use_xyz_order_and_compose_in_local_space() {
+        let angles = Vector3::new(0.35, -0.7, 1.2);
+        let expected = Quaternion::from_angle_z(Rad(angles.z))
+            * Quaternion::from_angle_y(Rad(angles.y))
+            * Quaternion::from_angle_x(Rad(angles.x));
+        let mut transform = Transform3D::new();
+        transform.override_rotation(angles);
+        assert_same_rotation(expected, transform.rotation());
+        assert!((transform.rotation_euler() - angles).magnitude() < 1.0e-5);
+
+        let delta = Vector3::new(-0.2, 0.1, 0.3);
+        let expected_delta = Quaternion::from_angle_z(Rad(delta.z))
+            * Quaternion::from_angle_y(Rad(delta.y))
+            * Quaternion::from_angle_x(Rad(delta.x));
+        transform.add_rotation(delta);
+        assert_same_rotation(
+            (expected * expected_delta).normalize(),
+            transform.rotation(),
+        );
+
+        transform.override_rotation(expected);
+        transform.add_rotation(expected_delta);
+        assert_same_rotation(
+            (expected * expected_delta).normalize(),
+            transform.rotation(),
+        );
+    }
+
+    #[test]
+    fn euler_conversions_preserve_orientation_at_and_near_gimbal_lock() {
+        for pitch in [-90.0_f32, -89.99, 0.0, 89.99, 90.0] {
+            let degrees = Vector3::new(35.0, pitch, 117.0);
+            let radians = Transform3D::euler_degrees_to_radians(degrees);
+            assert!(
+                (Transform3D::euler_radians_to_degrees(radians) - degrees).magnitude() < 1.0e-4
+            );
+            let original = Transform3D::euler_to_quaternion(radians);
+            let recovered = Transform3D::quaternion_to_euler(original * 2.0);
+            assert_same_rotation(original, Transform3D::euler_to_quaternion(recovered));
+        }
+    }
 
     #[test]
     fn transform2d_wraps_positions_across_positive_and_negative_chunk_boundaries() {

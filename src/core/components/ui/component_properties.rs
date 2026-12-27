@@ -1,4 +1,4 @@
-use cgmath::{InnerSpace, Quaternion, Rad, Rotation3, Vector2, Vector3};
+use cgmath::{InnerSpace, Vector2, Vector3};
 use egui::{ComboBox, DragValue, Ui};
 
 use crate::core::{
@@ -9,42 +9,50 @@ use crate::core::{
         mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
         script_runtime,
         sprite2d::Sprite2D,
-        ui::{DockPanelKind, EguiWidget, EguiWidgetKind},
+        ui::{DockPanelKind, EguiAnchor, EguiPosition, EguiWidget, EguiWidgetKind},
         world_environment::{FogSettings, ToneMapping, WorldEnvironment},
     },
     physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D, RigidBody2D, RigidBody3D},
-    scene::{Component, ComponentField, ComponentFieldKind, Object},
+    scene::{Component, ComponentField, ComponentFieldKind, Object, ObjectReference, Scene},
     transform::{Transform2D, Transform3D},
 };
 
 pub(crate) fn draw_components(
     ui: &mut Ui,
     object: &Object,
+    scene: &Scene,
     shared_widget: Option<&mut EguiWidget>,
 ) -> bool {
+    let owner = ObjectReference::from_object(object);
+    let options = object_picker_options(scene);
     let mut shared_widget = shared_widget;
     let mut mesh_changed = false;
     object.for_each_component_mut(|component| {
         if shared_widget.is_some() && component.as_any().is::<EguiWidget>() {
             return;
         }
-        let changed = draw_component_fields(ui, component);
+        let changed = draw_component_fields(ui, component, &owner, &options);
         if component.as_any().is::<Mesh3D>() {
             mesh_changed |= changed;
         }
     });
     if let Some(widget) = shared_widget.as_deref_mut() {
-        draw_component_fields(ui, widget);
+        draw_component_fields(ui, widget, &owner, &options);
     }
     mesh_changed
 }
 
-fn draw_component_fields(ui: &mut Ui, component: &mut dyn Component) -> bool {
+fn draw_component_fields(
+    ui: &mut Ui,
+    component: &mut dyn Component,
+    owner: &ObjectReference,
+    options: &[ObjectPickerOption],
+) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(script) = script_runtime::runtime_component_mut(component) {
         let name = script.display_name().to_owned();
         property_header(ui, &name, |ui| {
-            let unsupported = script.draw_fields(ui);
+            let unsupported = script.draw_fields(ui, owner, options);
             if unsupported > 0 {
                 ui.weak(format!(
                     "{unsupported} script field(s) use unsupported custom editor controls."
@@ -69,13 +77,20 @@ fn draw_component_fields(ui: &mut Ui, component: &mut dyn Component) -> bool {
             return;
         }
         for (index, field) in fields.into_iter().enumerate() {
-            ui.push_id(index, |ui| changed |= draw_component_field(ui, field));
+            ui.push_id(index, |ui| {
+                changed |= draw_component_field(ui, field, owner, options)
+            });
         }
     });
     changed
 }
 
-fn draw_component_field(ui: &mut Ui, field: ComponentField<'_>) -> bool {
+pub(crate) fn draw_component_field(
+    ui: &mut Ui,
+    field: ComponentField<'_>,
+    owner: &ObjectReference,
+    options: &[ObjectPickerOption],
+) -> bool {
     let label = field.name;
     match field.kind {
         ComponentFieldKind::Bool(value) => ui.checkbox(value, label).changed(),
@@ -148,6 +163,10 @@ fn draw_component_field(ui: &mut Ui, field: ComponentField<'_>) -> bool {
             })
             .inner
         }
+        ComponentFieldKind::Object {
+            value,
+            viewport_widget_only,
+        } => draw_object_picker(ui, &label, value, viewport_widget_only, owner, options),
         ComponentFieldKind::Choice {
             selected,
             options,
@@ -176,6 +195,105 @@ fn draw_component_field(ui: &mut Ui, field: ComponentField<'_>) -> bool {
         }
         ComponentFieldKind::CustomWithChange(mut draw) => draw(ui),
     }
+}
+
+pub(crate) struct ObjectPickerOption {
+    identity: usize,
+    reference: ObjectReference,
+    label: String,
+    viewport_widget: bool,
+}
+
+fn object_picker_options(scene: &Scene) -> Vec<ObjectPickerOption> {
+    scene
+        .descendants()
+        .filter_map(|object| {
+            let mut current = Some(object.clone());
+            let mut path = Vec::new();
+            while let Some(node) = current {
+                if node
+                    .get_component::<EguiWidget>()
+                    .is_some_and(|widget| matches!(widget.kind(), EguiWidgetKind::EditorRoot))
+                    || node
+                        .get_component::<crate::core::components::viewport::EditorGizmoViewport>()
+                        .is_some()
+                {
+                    return None;
+                }
+                path.push(node.name());
+                current = node.parent();
+            }
+            path.reverse();
+            let viewport_widget = object
+                .get_component::<EguiWidget>()
+                .is_some_and(|widget| matches!(widget.kind(), EguiWidgetKind::Viewport { .. }));
+            Some(ObjectPickerOption {
+                identity: object.identity(),
+                reference: ObjectReference::from_object(&object),
+                label: path.join(" / "),
+                viewport_widget,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn draw_object_picker(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut Option<ObjectReference>,
+    viewport_widget_only: bool,
+    owner: &ObjectReference,
+    options: &[ObjectPickerOption],
+) -> bool {
+    let selected = value.as_ref().and_then(|value| {
+        options.iter().find(|option| {
+            (!viewport_widget_only || option.viewport_widget)
+                && value.matches_in_context(&option.reference, owner)
+        })
+    });
+    let mut next = value.clone();
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let response = ComboBox::from_id_salt(label)
+            .selected_text(selected.map_or(
+                if value.is_some() {
+                    "Missing object"
+                } else {
+                    "None"
+                },
+                |option| option.label.as_str(),
+            ))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(value.is_none(), "None").clicked() {
+                    next = None;
+                }
+                for option in options
+                    .iter()
+                    .filter(|option| !viewport_widget_only || option.viewport_widget)
+                {
+                    if ui
+                        .selectable_label(
+                            selected.is_some_and(|selected| std::ptr::eq(selected, option)),
+                            &option.label,
+                        )
+                        .clicked()
+                    {
+                        next = Some(option.reference.clone());
+                    }
+                }
+            }).response;
+        if response.dnd_hover_payload::<usize>().is_some()
+            && let Some(identity) = response.dnd_release_payload::<usize>()
+            && let Some(option) = options.iter().find(|option| {
+                option.identity == *identity && (!viewport_widget_only || option.viewport_widget)
+            })
+        {
+            next = Some(option.reference.clone());
+        }
+    });
+    let changed = *value != next;
+    *value = next;
+    changed
 }
 
 fn property_header(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
@@ -227,47 +345,21 @@ pub(crate) fn draw_transform_3d(ui: &mut Ui, transform: &mut Transform3D) {
         }
     }
 
-    let mut rotation = quaternion_to_euler_degrees(transform.rotation());
+    let quaternion = transform.rotation();
+    let length = quaternion.magnitude();
+    let mut rotation = if length.is_finite() && length > f32::EPSILON {
+        Transform3D::euler_radians_to_degrees(transform.rotation_euler())
+    } else {
+        Vector3::new(0.0, 0.0, 0.0)
+    };
     if draw_vector3(ui, "Rotation (°)", &mut rotation) {
-        transform.override_rotation(euler_degrees_to_quaternion(rotation));
+        transform.override_rotation(Transform3D::euler_degrees_to_radians(rotation));
     }
     let mut scale = transform.scale();
     if draw_vector3(ui, "Scale", &mut scale) {
         transform.override_scale(scale);
     }
     ui.weak(format!("Chunk size: {}", transform.chunk_size()));
-}
-
-fn quaternion_to_euler_degrees(rotation: Quaternion<f32>) -> Vector3<f32> {
-    let length = (rotation.s * rotation.s
-        + rotation.v.x * rotation.v.x
-        + rotation.v.y * rotation.v.y
-        + rotation.v.z * rotation.v.z)
-        .sqrt();
-    let q = if length.is_finite() && length > f32::EPSILON {
-        Quaternion::new(
-            rotation.s / length,
-            rotation.v.x / length,
-            rotation.v.y / length,
-            rotation.v.z / length,
-        )
-    } else {
-        Quaternion::new(1.0, 0.0, 0.0, 0.0)
-    };
-    let x = q.v.x;
-    let y = q.v.y;
-    let z = q.v.z;
-    let roll = (2.0 * (q.s * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
-    let pitch = (2.0 * (q.s * y - z * x)).clamp(-1.0, 1.0).asin();
-    let yaw = (2.0 * (q.s * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
-    Vector3::new(roll.to_degrees(), pitch.to_degrees(), yaw.to_degrees())
-}
-
-fn euler_degrees_to_quaternion(rotation: Vector3<f32>) -> Quaternion<f32> {
-    (Quaternion::from_angle_z(Rad(rotation.z.to_radians()))
-        * Quaternion::from_angle_y(Rad(rotation.y.to_radians()))
-        * Quaternion::from_angle_x(Rad(rotation.x.to_radians())))
-    .normalize()
 }
 
 pub(crate) fn draw_camera(ui: &mut Ui, camera: &mut Camera, id: usize) {
@@ -1027,6 +1119,7 @@ pub(crate) fn draw_egui_widget(ui: &mut Ui, widget: &mut EguiWidget, id: usize) 
                 "Separator",
                 "Editor Root",
                 "Dock Panel",
+                "Viewport",
                 "Toolbar",
                 "Scene Tree",
                 "File Explorer",
@@ -1039,6 +1132,40 @@ pub(crate) fn draw_egui_widget(ui: &mut Ui, widget: &mut EguiWidget, id: usize) 
         });
     if selected_kind != current_kind {
         *widget.kind_mut() = default_widget_kind(&selected_kind);
+    }
+
+    let mut positioned = widget.position.is_some();
+    if ui.checkbox(&mut positioned, "Position manually").changed() {
+        widget.position = positioned.then_some(EguiPosition::default());
+    }
+    if let Some(position) = &mut widget.position {
+        ComboBox::from_id_salt(("egui widget anchor", id))
+            .selected_text(format!("{:?}", position.anchor))
+            .show_ui(ui, |ui| {
+                for anchor in [
+                    EguiAnchor::TopLeft,
+                    EguiAnchor::TopCenter,
+                    EguiAnchor::TopRight,
+                    EguiAnchor::CenterLeft,
+                    EguiAnchor::Center,
+                    EguiAnchor::CenterRight,
+                    EguiAnchor::BottomLeft,
+                    EguiAnchor::BottomCenter,
+                    EguiAnchor::BottomRight,
+                ] {
+                    ui.selectable_value(&mut position.anchor, anchor, format!("{anchor:?}"));
+                }
+            });
+        draw_f32_array(ui, "Offset (points)", &mut position.offset, None);
+    }
+
+    let mut sized = widget.size.is_some();
+    if ui.checkbox(&mut sized, "Custom size").changed() {
+        widget.size = sized.then_some([0.0, 0.0]);
+    }
+    if let Some(size) = &mut widget.size {
+        ui.weak("Size in points (0 uses the automatic size).");
+        draw_f32_array(ui, "Size", size, Some(0.0..=f32::MAX));
     }
 
     if matches!(widget.kind(), EguiWidgetKind::Inspector) {
@@ -1084,6 +1211,16 @@ pub(crate) fn draw_egui_widget(ui: &mut Ui, widget: &mut EguiWidget, id: usize) 
                         ui.selectable_value(position, option, format!("{option:?}"));
                     }
                 });
+        }
+        EguiWidgetKind::Viewport { width, height } => {
+            ui.weak("Requires a Viewport component on this object.");
+            ui.label("Size in points (0 fills available space)");
+            ui.add(DragValue::new(width).range(0.0..=f32::MAX).prefix("Width "));
+            ui.add(
+                DragValue::new(height)
+                    .range(0.0..=f32::MAX)
+                    .prefix("Height "),
+            );
         }
         EguiWidgetKind::SceneTree { .. } => {
             ui.label("Excluded root names");
@@ -1146,6 +1283,7 @@ fn widget_kind_name(kind: &EguiWidgetKind) -> &'static str {
         EguiWidgetKind::Separator => "Separator",
         EguiWidgetKind::EditorRoot => "Editor Root",
         EguiWidgetKind::DockPanel { .. } => "Dock Panel",
+        EguiWidgetKind::Viewport { .. } => "Viewport",
         EguiWidgetKind::Toolbar => "Toolbar",
         EguiWidgetKind::SceneTree { .. } => "Scene Tree",
         EguiWidgetKind::FileExplorer { .. } => "File Explorer",
@@ -1185,6 +1323,10 @@ fn default_widget_kind(name: &str) -> EguiWidgetKind {
         "Editor Root" => EguiWidgetKind::EditorRoot,
         "Dock Panel" => EguiWidgetKind::DockPanel {
             position: DockPanelKind::Central,
+        },
+        "Viewport" => EguiWidgetKind::Viewport {
+            width: 0.0,
+            height: 0.0,
         },
         "Toolbar" => EguiWidgetKind::Toolbar,
         "Scene Tree" => EguiWidgetKind::SceneTree {
@@ -1367,8 +1509,13 @@ mod tests {
 
     #[test]
     fn rotation_editor_conversion_round_trips_euler_angles() {
-        let expected = euler_degrees_to_quaternion(Vector3::new(35.0, -42.0, 117.0));
-        let actual = euler_degrees_to_quaternion(quaternion_to_euler_degrees(expected));
+        let degrees = Vector3::new(35.0, -42.0, 117.0);
+        let expected =
+            Transform3D::euler_to_quaternion(Transform3D::euler_degrees_to_radians(degrees));
+        let displayed =
+            Transform3D::euler_radians_to_degrees(Transform3D::quaternion_to_euler(expected));
+        let actual =
+            Transform3D::euler_to_quaternion(Transform3D::euler_degrees_to_radians(displayed));
         assert!(expected.dot(actual).abs() > 0.9999);
     }
 
@@ -1403,7 +1550,7 @@ mod tests {
             .clone();
         let context = egui::Context::default();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            draw_components(ui, &object, Some(&mut shared_widget));
+            draw_components(ui, &object, &scene, Some(&mut shared_widget));
         });
         output.textures_delta.clear();
     }
@@ -1415,7 +1562,7 @@ mod tests {
         object.add_component(InspectorFixture { health: 100.0 });
         let context = egui::Context::default();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            draw_components(ui, &object, None);
+            draw_components(ui, &object, &scene, None);
         });
         let rendered_text = output
             .shapes
@@ -1428,5 +1575,146 @@ mod tests {
 
         assert!(rendered_text.iter().any(|text| text == "Health"));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn object_picker_filters_selects_clears_and_displays_missing_targets() {
+        let mut scene = Scene::new();
+        let owner = scene.create_object("Owner");
+        let display = scene.create_object("Display");
+        display.add_component(EguiWidget::viewport());
+        let other = scene.create_object("Not a viewport");
+        let owner_ref = ObjectReference::from_object(&owner);
+        let mut value = None;
+        let context = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0));
+
+        let mut frame = |events| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_object_picker(
+                        ui,
+                        "Target",
+                        &mut value,
+                        true,
+                        &owner_ref,
+                        &object_picker_options(&scene),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let find = |output: &egui::FullOutput, name: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(text.pos + egui::vec2(4.0, 5.0))
+                }
+                _ => None,
+            })
+        };
+        let click = |position, pressed| {
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+
+        let output = frame(Vec::new());
+        let none = find(&output, "None").unwrap();
+        frame(click(none, true));
+        frame(click(none, false));
+        let output = frame(Vec::new());
+        assert!(find(&output, "Not a viewport").is_none());
+        let choice = find(&output, "Display").expect("viewport widget is selectable");
+        frame(click(choice, true));
+        frame(click(choice, false));
+        let output = frame(Vec::new());
+        assert!(find(&output, "Display").is_some());
+
+        let selected = find(&output, "Display").unwrap();
+        frame(click(selected, true));
+        frame(click(selected, false));
+        let output = frame(Vec::new());
+        let clear = find(&output, "None").unwrap();
+        frame(click(clear, true));
+        frame(click(clear, false));
+        let output = frame(Vec::new());
+        assert!(find(&output, "None").is_some());
+        drop(frame);
+
+        value = Some(ObjectReference::from_object(&other));
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            draw_object_picker(
+                ui,
+                "Target",
+                &mut value,
+                true,
+                &owner_ref,
+                &object_picker_options(&scene),
+            );
+        });
+        output.textures_delta.clear();
+        assert!(find(&output, "Missing object").is_some());
+    }
+
+    #[test]
+    fn object_picker_accepts_only_matching_dragged_objects() {
+        let mut scene = Scene::new();
+        let owner = scene.create_object("Owner");
+        let display = scene.create_object("Display");
+        display.add_component(EguiWidget::viewport());
+        let other = scene.create_object("Other");
+        let owner_ref = ObjectReference::from_object(&owner);
+        let mut value = None;
+        let context = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0));
+        let mut frame = |events| {
+            let mut output = context.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| {
+                    ui.add(egui::Button::new("Drag Display").sense(egui::Sense::drag()))
+                        .dnd_set_drag_payload(display.identity());
+                    ui.add(egui::Button::new("Drag Other").sense(egui::Sense::drag()))
+                        .dnd_set_drag_payload(other.identity());
+                    draw_object_picker(ui, "Target", &mut value, true, &owner_ref, &object_picker_options(&scene));
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let find = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + egui::vec2(4.0, 5.0)),
+                _ => None,
+            }).unwrap()
+        };
+        let output = frame(Vec::new());
+        let display_pos = find(&output, "Drag Display");
+        let other_pos = find(&output, "Drag Other");
+        let target_pos = find(&output, "None");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        for source in [other_pos, display_pos] {
+            frame(vec![egui::Event::PointerMoved(source), button(source, true)]);
+            frame(vec![egui::Event::PointerMoved(target_pos)]);
+            let output = frame(vec![button(target_pos, false)]);
+            if source == other_pos {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "None")));
+            }
+        }
+        drop(frame);
+        assert_eq!(value, Some(ObjectReference::from_object(&display)));
     }
 }

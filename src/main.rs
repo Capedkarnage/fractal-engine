@@ -1,7 +1,8 @@
 use anyhow::Result;
 use cgmath::{InnerSpace, Quaternion, Rad, Rotation, Rotation3, Vector2, Vector3};
 use engine::{
-    EditorCommand, EditorObjectKind, Game, RenderMode, SimulationState, WindowSettings,
+    EditorCommand, EditorObjectKind, Game, ProjectSettings, RenderMode, SimulationState,
+    StartupScene, WindowMode, WindowSettings,
     core::{
         components::{
             camera::Camera,
@@ -9,8 +10,11 @@ use engine::{
             mesh3d::Mesh3D,
             script_runtime,
             sprite2d::Sprite2D,
-            ui::{ConsolePerformance, DockPanelKind, EguiWidget},
-            viewport::{Viewport, ViewportScene},
+            ui::{
+                AssetFilter, ConsolePerformance, DockPanelKind, EditorPanelLayout, EguiWidget, EguiWidgetKind,
+                editor_panel_layout, set_editor_panel_layout,
+            },
+            viewport::{EditorGizmoViewport, Viewport, ViewportScene},
             world_environment::WorldEnvironment,
         },
         input::Input,
@@ -18,6 +22,7 @@ use engine::{
             Collider2D, Collider3D, PhysicsWorld2D, PhysicsWorld3D, RigidBody2D, RigidBody3D,
             StaticBody2D, StaticBody3D,
         },
+        render::AntiAliasing,
         scene::{Component, ComponentType, Object, Scene},
         transform::{Transform2D, Transform3D},
     },
@@ -27,17 +32,41 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
+    sync::mpsc::{self, Receiver, TryRecvError},
     time::Duration,
 };
+use serde::{Deserialize, Serialize};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod project_build;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_export;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_manager;
 
 const EDITOR_UI_ROOT_NAME: &str = "Editor UI";
 const EDITOR_VIEWPORT_ROOT_NAME: &str = "Editor Viewport";
+
+mod editor_gizmos;
 
 #[derive(Clone, Copy)]
 enum PlaybackAction {
     Play,
     Pause,
     Stop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneFileAction {
+    Save,
+    Load,
+    SaveObject,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectAction {
+    Close,
+    Quit,
 }
 
 struct ComponentDefinition {
@@ -154,6 +183,10 @@ fn component_definitions() -> Vec<ComponentDefinition> {
         ComponentDefinition {
             name: "Egui Widget (Vertical)",
             create: || Box::new(EguiWidget::vertical()),
+        },
+        ComponentDefinition {
+            name: "Egui Widget (Viewport)",
+            create: || Box::new(EguiWidget::viewport()),
         },
         ComponentDefinition {
             name: "Light (Ambient)",
@@ -386,8 +419,90 @@ impl FramePerformanceAccumulator {
     }
 }
 
+#[derive(Clone)]
+struct SceneHistoryEntry {
+    serialized: String,
+    source_path: Option<PathBuf>,
+    source_is_local: bool,
+}
+
+enum SceneOpenTarget {
+    File { path: PathBuf, back: bool },
+    Previous(SceneHistoryEntry),
+}
+
+enum LeaveAction {
+    Open(SceneOpenTarget),
+    Project(ProjectAction),
+}
+
+enum LeaveSaveState {
+    ChoosingPath,
+    SavingScene { expected_message: String, path: PathBuf },
+    SavingSettings,
+}
+
+struct SceneChangeInFlight {
+    expected_message: String,
+    previous: Option<SceneHistoryEntry>,
+    pop_history: bool,
+    source_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct EditorRenderOptions {
+    wireframe: bool,
+    colliders: bool,
+    overlay: bool,
+    gizmos: bool,
+}
+
+impl Default for EditorRenderOptions {
+    fn default() -> Self {
+        Self { wireframe: false, colliders: false, overlay: false, gizmos: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct EditorOptions {
+    render: EditorRenderOptions,
+    gizmo: editor_gizmos::GizmoSettings,
+    camera_speed: f32,
+    asset_filter: AssetFilter,
+    console_collapsed: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_target: project_export::ExportTarget,
+}
+
+impl Default for EditorOptions {
+    fn default() -> Self {
+        Self {
+            render: EditorRenderOptions::default(),
+            gizmo: editor_gizmos::GizmoSettings::default(),
+            camera_speed: 6.0,
+            asset_filter: AssetFilter::default(),
+            console_collapsed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            export_target: project_export::ExportTarget::default(),
+        }
+    }
+}
+
+impl EditorOptions {
+    fn is_valid(&self) -> bool {
+        self.gizmo.is_valid()
+            && self.camera_speed.is_finite()
+            && (0.5..=1000.0).contains(&self.camera_speed)
+            && !(self.render.wireframe && self.render.overlay)
+    }
+}
+
 #[derive(Default)]
 struct EngineEditor {
+    project_root: PathBuf,
+    engine_root: PathBuf,
     selected_object: Rc<RefCell<Option<Object>>>,
     scene_tree_root: Option<Object>,
     scene_tree_widget: Option<Object>,
@@ -397,6 +512,7 @@ struct EngineEditor {
     status: Rc<RefCell<String>>,
     status_widget: Option<Object>,
     console_widget: Option<Object>,
+    editor_ui_root: Option<Object>,
     editor_viewport: Option<Object>,
     editor_camera: Option<Object>,
     editor_camera_yaw: f32,
@@ -406,20 +522,218 @@ struct EngineEditor {
     frame_delta: Duration,
     frame_performance: FramePerformanceAccumulator,
     game_settings_open: Rc<Cell<bool>>,
-    game_chunk_size_2d: f32,
-    game_chunk_size_3d: f32,
-    draft_chunk_size_2d: f32,
-    draft_chunk_size_3d: f32,
+    game_settings: Option<ProjectSettings>,
+    draft_game_settings: Option<ProjectSettings>,
+    scene_file_action: Rc<Cell<Option<SceneFileAction>>>,
+    requested_save: Rc<Cell<bool>>,
+    scene_save_object: Option<Object>,
+    scene_file_path: String,
+    confirm_scene_overwrite: bool,
+    saved_scene_path: Option<PathBuf>,
+    scene_save_in_flight: Option<PathBuf>,
+    saved_scene_snapshot: Option<String>,
+    refresh_scene_baseline: bool,
+    scene_snapshot_error: Option<String>,
+    scene_history: Vec<SceneHistoryEntry>,
+    dialog_scene_open: Option<PathBuf>,
+    pending_scene_open: Option<SceneOpenTarget>,
+    scene_change_in_flight: Option<SceneChangeInFlight>,
+    leave_action: Option<LeaveAction>,
+    leave_save_state: Option<LeaveSaveState>,
+    leave_saved_path: Option<PathBuf>,
+    leave_ready: bool,
+    pending_previous_scene: Option<SceneHistoryEntry>,
     game_viewport_scene_scope: Option<Object>,
     editor_roots: Vec<Object>,
     render_mode_buttons: Vec<(Object, RenderMode)>,
     simulation_state: Cell<SimulationState>,
     requested_playback_action: Rc<Cell<Option<PlaybackAction>>>,
+    requested_build: Rc<Cell<bool>>,
+    build_receiver: Option<Receiver<Result<(String, bool), String>>>,
+    build_progress: Option<Receiver<String>>,
+    play_after_build: bool,
+    engine_library_fingerprint: Option<(u64, std::time::SystemTime)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_open: Rc<Cell<bool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    confirm_export_replace: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_target: project_export::ExportTarget,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_receiver: Option<Receiver<Result<String, String>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_progress: Option<Receiver<String>>,
     play_snapshot: Option<String>,
+    restore_clean_baseline_after_play: bool,
     viewport_rect: Option<egui::Rect>,
+    transform_gizmos: editor_gizmos::TransformGizmos,
+    requested_project_action: Rc<Cell<Option<ProjectAction>>>,
+    quit: bool,
+    panel_layout_initialized: bool,
+    panel_layout_saved: Option<EditorPanelLayout>,
+    editor_options_saved: Option<EditorOptions>,
+    editor_options_attempted: Option<EditorOptions>,
+    render_options: EditorRenderOptions,
+    restore_render_options: bool,
+    startup_scene_error: Option<String>,
 }
 
 impl EngineEditor {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn initialize_editor_options(&mut self) {
+        if self.project_root.as_os_str().is_empty() {
+            return;
+        }
+        let path = self.project_root.join(".fractal/editor-options.ron");
+        let options = match std::fs::read_to_string(&path) {
+            Ok(text) => match ron::from_str::<EditorOptions>(&text) {
+                Ok(options) if options.is_valid() => options,
+                Ok(_) => {
+                    self.set_status("Cannot load editor options: invalid values.");
+                    return;
+                }
+                Err(error) => {
+                    self.set_status(format!("Cannot load editor options: {error}"));
+                    return;
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => EditorOptions::default(),
+            Err(error) => {
+                self.set_status(format!("Cannot load editor options: {error}"));
+                return;
+            }
+        };
+        self.transform_gizmos.apply_settings(&options.gizmo);
+        self.editor_camera_speed = options.camera_speed;
+        self.render_options = options.render.clone();
+        self.restore_render_options = true;
+        self.export_target = options.export_target;
+        if let Some(browser) = &self.file_explorer_widget
+            && let Some(mut widget) = browser.get_component_mut::<EguiWidget>()
+        {
+            widget.set_asset_filter(options.asset_filter);
+        }
+        if let Some(console) = &self.console_widget
+            && let Some(mut widget) = console.get_component_mut::<EguiWidget>()
+        {
+            widget.set_console_collapsed(options.console_collapsed);
+        }
+        self.editor_options_saved = Some(options);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_editor_options(&mut self, context: &egui::Context) {
+        if self.editor_options_saved.is_none() || context.input(|input| input.pointer.any_down()) {
+            return;
+        }
+        let options = EditorOptions {
+            render: self.render_options.clone(),
+            gizmo: self.transform_gizmos.settings(),
+            camera_speed: self.editor_camera_speed,
+            asset_filter: self.file_explorer_widget.as_ref()
+                .and_then(|object| object.get_component::<EguiWidget>())
+                .map_or(AssetFilter::default(), |widget| widget.asset_filter()),
+            console_collapsed: self.console_widget.as_ref()
+                .and_then(|object| object.get_component::<EguiWidget>())
+                .is_some_and(|widget| widget.console_collapsed()),
+            export_target: self.export_target,
+        };
+        if self.editor_options_saved.as_ref() == Some(&options)
+            || self.editor_options_attempted.as_ref() == Some(&options)
+        {
+            return;
+        }
+        let directory = self.project_root.join(".fractal");
+        let result = (|| -> Result<()> {
+            std::fs::create_dir_all(&directory)?;
+            let text = ron::ser::to_string_pretty(&options, ron::ser::PrettyConfig::default())?;
+            engine::core::file_io::write_atomic(&directory.join("editor-options.ron"), text.as_bytes())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.editor_options_saved = Some(options);
+                self.editor_options_attempted = None;
+            }
+            Err(error) => {
+                self.editor_options_attempted = Some(options);
+                self.set_status(format!("Cannot save editor options: {error:#}"));
+            }
+        }
+    }
+
+    fn update_playback_shortcut(&mut self, play_pause: bool, stop: bool) {
+        if stop {
+            self.requested_playback_action.set(Some(PlaybackAction::Stop));
+        } else if play_pause {
+            self.requested_playback_action
+                .set(Some(match self.simulation_state.get() {
+                    SimulationState::Running => PlaybackAction::Pause,
+                    SimulationState::Paused | SimulationState::Stopped => PlaybackAction::Play,
+                }));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn initialize_panel_layout(&mut self, context: &egui::Context) {
+        if self.panel_layout_initialized || self.project_root.as_os_str().is_empty() {
+            return;
+        }
+        self.panel_layout_initialized = true;
+        let path = self.project_root.join(".fractal/editor-layout.ron");
+        let layout = match std::fs::read_to_string(&path) {
+            Ok(text) => match ron::from_str::<EditorPanelLayout>(&text) {
+                Ok(layout) if layout.is_valid() => layout,
+                Ok(_) => {
+                    self.set_status("Cannot load editor panel sizes: invalid sizes.");
+                    return;
+                }
+                Err(error) => {
+                    self.set_status(format!("Cannot load editor panel sizes: {error}"));
+                    return;
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                EditorPanelLayout::default()
+            }
+            Err(error) => {
+                self.set_status(format!("Cannot load editor panel sizes: {error}"));
+                return;
+            }
+        };
+        set_editor_panel_layout(context, layout.clone());
+        self.panel_layout_saved = Some(layout);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_panel_layout(&mut self, context: &egui::Context) {
+        if context.input(|input| input.pointer.any_down()) {
+            return;
+        }
+        let (Some(previous), Some(layout)) =
+            (&self.panel_layout_saved, editor_panel_layout(context))
+        else {
+            return;
+        };
+        if *previous == layout {
+            return;
+        }
+        let directory = self.project_root.join(".fractal");
+        let result = (|| -> Result<()> {
+            std::fs::create_dir_all(&directory)?;
+            let text = ron::ser::to_string_pretty(&layout, ron::ser::PrettyConfig::default())?;
+            engine::core::file_io::write_atomic(
+                &directory.join("editor-layout.ron"),
+                text.as_bytes(),
+            )?;
+            Ok(())
+        })();
+        self.panel_layout_saved = Some(layout);
+        if let Err(error) = result {
+            self.set_status(format!("Cannot save editor panel sizes: {error:#}"));
+        }
+    }
+
     fn add_widget(parent: &mut Object, name: &str, widget: EguiWidget) -> Object {
         let object = parent.create_object(name);
         object.add_component(widget);
@@ -448,8 +762,12 @@ impl EngineEditor {
     }
 
     fn create_editor_ui(&mut self, scene: &mut Scene) {
+        if self.scene_file_path.is_empty() {
+            self.scene_file_path = "res/scene.fscn".to_owned();
+        }
         let mut editor_root = scene.create_object(EDITOR_UI_ROOT_NAME);
         editor_root.add_component(EguiWidget::editor_root());
+        self.editor_ui_root = Some(editor_root.clone_handle());
         self.scene_tree_root = None;
         self.editor_roots.push(editor_root.clone_handle());
 
@@ -473,28 +791,16 @@ impl EngineEditor {
 
         let save_button =
             Self::add_widget(&mut file_menu, "Save Scene", EguiWidget::button("Save"));
-        let pending_commands = Rc::clone(&self.pending_commands);
-        let excluded_roots = self.editor_roots.clone();
+        let requested_save = Rc::clone(&self.requested_save);
         save_button.activated().connect(move |_| {
-            pending_commands
-                .borrow_mut()
-                .push(EditorCommand::SaveSceneExcludingRoots {
-                    path: PathBuf::from("scene.fscn"),
-                    excluded_roots: excluded_roots.clone(),
-                });
+            requested_save.set(true);
         });
 
         let load_button =
             Self::add_widget(&mut file_menu, "Load Scene", EguiWidget::button("Load"));
-        let pending_commands = Rc::clone(&self.pending_commands);
-        let preserved_roots = self.editor_roots.clone();
+        let scene_file_action = Rc::clone(&self.scene_file_action);
         load_button.activated().connect(move |_| {
-            pending_commands
-                .borrow_mut()
-                .push(EditorCommand::LoadScene {
-                    path: PathBuf::from("scene.fscn"),
-                    preserved_roots: preserved_roots.clone(),
-                });
+            scene_file_action.set(Some(SceneFileAction::Load));
         });
 
         let settings_button = Self::add_widget(
@@ -506,6 +812,23 @@ impl EngineEditor {
         settings_button
             .activated()
             .connect(move |_| game_settings_open.set(true));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (title, action) in [
+                ("Close Project", ProjectAction::Close),
+                ("Quit", ProjectAction::Quit),
+            ] {
+                let button = Self::add_widget(&mut file_menu, title, EguiWidget::button(title));
+                let requested = Rc::clone(&self.requested_project_action);
+                button
+                    .activated()
+                    .connect(move |_| requested.set(Some(action)));
+            }
+            let export = Self::add_widget(&mut file_group, "Export", EguiWidget::button("Export"));
+            let export_open = Rc::clone(&self.export_open);
+            export.activated().connect(move |_| export_open.set(true));
+        }
 
         let mut playback_group = Self::add_widget(
             &mut toolbar_layout,
@@ -530,6 +853,7 @@ impl EngineEditor {
             ("Wireframe", RenderMode::Wireframe),
             ("Colliders", RenderMode::ColliderView),
             ("Overlay", RenderMode::WireframeOverlay),
+            ("Gizmos", RenderMode::Gizmos),
         ] {
             let button = Self::add_widget(
                 &mut render_group,
@@ -544,32 +868,16 @@ impl EngineEditor {
             });
             self.render_mode_buttons.push((button.clone_handle(), mode));
         }
-
-        let mut hierarchy = Self::add_widget(
-            &mut editor_root,
-            "Hierarchy",
-            EguiWidget::dock_panel(DockPanelKind::Left),
-        );
-        let mut hierarchy_layout =
-            Self::add_widget(&mut hierarchy, "Hierarchy Layout", EguiWidget::vertical());
-        self.scene_tree_widget = Some(Self::add_widget(
-            &mut hierarchy_layout,
-            "Scene Tree",
-            EguiWidget::scene_tree_excluding_roots(vec![
-                EDITOR_UI_ROOT_NAME.to_owned(),
-                EDITOR_VIEWPORT_ROOT_NAME.to_owned(),
-            ]),
-        ));
-        self.file_explorer_widget = Some(Self::add_widget(
-            &mut hierarchy_layout,
-            "File Explorer",
-            EguiWidget::file_explorer(),
-        ));
+        let build = Self::add_widget(&mut render_group, "Build", EguiWidget::button("Build"));
+        let requested_build = Rc::clone(&self.requested_build);
+        build
+            .activated()
+            .connect(move |_| requested_build.set(true));
 
         let mut inspector = Self::add_widget(
             &mut editor_root,
             "Inspector Panel",
-            EguiWidget::dock_panel(DockPanelKind::Right),
+            EguiWidget::dock_panel(DockPanelKind::Left),
         );
         let options = component_option_names();
         let mut inspector_widget = EguiWidget::inspector();
@@ -578,6 +886,25 @@ impl EngineEditor {
             &mut inspector,
             "Inspector",
             inspector_widget,
+        ));
+
+        let mut hierarchy = Self::add_widget(
+            &mut editor_root,
+            "Hierarchy",
+            EguiWidget::dock_panel(DockPanelKind::Right),
+        );
+        self.scene_tree_widget = Some(Self::add_widget(
+            &mut hierarchy,
+            "Scene Tree",
+            EguiWidget::scene_tree_excluding_roots(vec![
+                EDITOR_UI_ROOT_NAME.to_owned(),
+                EDITOR_VIEWPORT_ROOT_NAME.to_owned(),
+            ]),
+        ));
+        self.file_explorer_widget = Some(Self::add_widget(
+            &mut hierarchy,
+            "File Explorer",
+            EguiWidget::file_explorer(),
         ));
 
         let mut status_panel = Self::add_widget(
@@ -603,6 +930,295 @@ impl EngineEditor {
         );
     }
 
+    fn main_scene_path(&self) -> Option<PathBuf> {
+        match &self.game_settings.as_ref()?.startup_scene {
+            StartupScene::File(path) => Some(PathBuf::from(path)),
+            _ => None,
+        }
+    }
+
+    fn is_main_scene(&self, scene: &Scene) -> bool {
+        let current = self.saved_scene_path.as_deref().or_else(|| scene.source_path());
+        let (Some(current), Some(main)) = (current, self.main_scene_path()) else {
+            return false;
+        };
+        match (current.canonicalize(), main.canonicalize()) {
+            (Ok(current), Ok(main)) => current == main,
+            _ => current == main,
+        }
+    }
+
+    fn scene_back_target(&self, scene: &Scene) -> Option<SceneOpenTarget> {
+        if self.is_main_scene(scene) {
+            return None;
+        }
+        self.scene_history
+            .last()
+            .cloned()
+            .map(SceneOpenTarget::Previous)
+            .or_else(|| {
+                self.main_scene_path()
+                    .map(|path| SceneOpenTarget::File { path, back: true })
+            })
+    }
+
+    fn begin_leave(&mut self, action: LeaveAction) {
+        if self.leave_action.is_some() {
+            return;
+        }
+        if self.pending_scene_open.is_some() || self.scene_change_in_flight.is_some() {
+            self.set_status("Wait for the current scene to finish opening.");
+            return;
+        }
+        self.leave_saved_path = None;
+        self.leave_action = Some(action);
+    }
+
+    fn capture_scene_baseline(&mut self, scene: &Scene, saved: bool) {
+        if !saved {
+            self.saved_scene_snapshot = None;
+            return;
+        }
+        match scene.serialize_excluding_roots(&self.editor_roots) {
+            Ok(snapshot) => {
+                self.saved_scene_snapshot = Some(snapshot);
+                self.scene_snapshot_error = None;
+            }
+            Err(error) => {
+                self.saved_scene_snapshot = None;
+                let message = format!("Cannot track unsaved scene changes: {error:#}");
+                self.scene_snapshot_error = Some(message.clone());
+                self.set_status(message);
+            }
+        }
+    }
+
+    fn scene_has_unsaved_changes(&mut self, scene: &Scene) -> bool {
+        let pending_rename = self.inspector_widget.as_ref()
+            .and_then(|inspector| inspector.get_component::<EguiWidget>())
+            .is_some_and(|widget| widget.has_pending_rename(scene));
+        let pending_edits = self.pending_commands.borrow().iter().any(|command| matches!(command,
+            EditorCommand::CreateObject { .. } | EditorCommand::CreateRootObject { .. }
+            | EditorCommand::CreateCube { .. } | EditorCommand::DestroyObject(_)
+            | EditorCommand::RenameObject { .. } | EditorCommand::AddComponent { .. }
+            | EditorCommand::RemoveComponent { .. } | EditorCommand::LoadMeshAsset { .. }
+            | EditorCommand::InstantiatePrefab { .. } | EditorCommand::MakePrefabLocal { .. }
+            | EditorCommand::ReparentObject { .. } | EditorCommand::SetChunkSizes { .. }
+        ));
+        if pending_rename || pending_edits {
+            return true;
+        }
+        let Some(saved) = self.saved_scene_snapshot.as_ref() else { return true; };
+        let local_path = self.saved_scene_path.as_deref().or_else(|| {
+            scene.source_is_local().then(|| scene.source_path()).flatten()
+        });
+        if local_path.is_some_and(|path| !path.is_file()) {
+            return true;
+        }
+        if let Some(snapshot) = &self.play_snapshot {
+            return snapshot != saved;
+        }
+        match scene.serialize_excluding_roots(&self.editor_roots) {
+            Ok(snapshot) => {
+                self.scene_snapshot_error = None;
+                snapshot != *saved
+            }
+            Err(error) => {
+                let message = format!("Cannot track unsaved scene changes: {error:#}");
+                if self.scene_snapshot_error.as_deref() != Some(&message) {
+                    self.set_status(message.clone());
+                    self.scene_snapshot_error = Some(message);
+                }
+                true
+            }
+        }
+    }
+
+    fn queue_leave_scene_save(&mut self, path: PathBuf) {
+        self.scene_save_in_flight = Some(path.clone());
+        self.leave_save_state = Some(LeaveSaveState::SavingScene {
+            expected_message: format!("Saved scene '{}'", path.display()),
+            path: path.clone(),
+        });
+        self.pending_commands
+            .borrow_mut()
+            .push(EditorCommand::SaveSceneExcludingRoots {
+                path,
+                excluded_roots: self.editor_roots.clone(),
+            });
+    }
+
+    fn save_current_scene(&mut self, scene: &Scene) {
+        if self.simulation_state.get() != SimulationState::Stopped {
+            self.set_status("Stop the simulation before saving a scene.");
+            return;
+        }
+        if self.scene_save_in_flight.is_some()
+            || self.pending_scene_open.is_some()
+            || self.scene_change_in_flight.is_some()
+            || self.leave_action.is_some()
+        {
+            self.set_status("Wait for the current scene operation to finish before saving.");
+            return;
+        }
+        let path = self.saved_scene_path.clone().or_else(|| {
+            scene.source_is_local().then(|| scene.source_path().map(PathBuf::from)).flatten()
+        });
+        if let Some(path) = path {
+            self.scene_save_in_flight = Some(path.clone());
+            self.pending_commands.borrow_mut().push(EditorCommand::SaveSceneExcludingRoots {
+                path,
+                excluded_roots: self.editor_roots.clone(),
+            });
+        } else {
+            self.scene_file_path = scene.source_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "res/scene.fscn".to_owned());
+            self.confirm_scene_overwrite = false;
+            self.scene_file_action.set(Some(SceneFileAction::Save));
+        }
+    }
+
+    fn finish_leave(&mut self, scene: &Scene) {
+        if !self.leave_ready {
+            return;
+        }
+        self.leave_ready = false;
+        let is_forward_open = matches!(
+            self.leave_action,
+            Some(LeaveAction::Open(SceneOpenTarget::File { back: false, .. }))
+        );
+        if is_forward_open {
+            let path = self
+                .leave_saved_path
+                .clone()
+                .or_else(|| self.saved_scene_path.clone())
+                .or_else(|| scene.source_path().map(PathBuf::from));
+            let entry = if let Some(path) = path {
+                #[cfg(not(target_arch = "wasm32"))]
+                let text = engine::core::resource_pack::read_project_text(&path)
+                    .map_err(|error| error.to_string());
+                #[cfg(target_arch = "wasm32")]
+                let text = std::fs::read_to_string(&path).map_err(|error| error.to_string());
+                match text {
+                    Ok(serialized) => SceneHistoryEntry {
+                        serialized,
+                        source_path: Some(path),
+                        source_is_local: self.leave_saved_path.is_some()
+                            || self.saved_scene_path.is_some()
+                            || scene.source_is_local(),
+                    },
+                    Err(error) => {
+                        self.set_status(format!("Cannot preserve the previous scene: {error}"));
+                        return;
+                    }
+                }
+            } else {
+                match ron::ser::to_string(&Scene::new()) {
+                    Ok(serialized) => SceneHistoryEntry {
+                        serialized,
+                        source_path: None,
+                        source_is_local: false,
+                    },
+                    Err(error) => {
+                        self.set_status(format!("Cannot preserve the previous scene: {error}"));
+                        return;
+                    }
+                }
+            };
+            self.pending_previous_scene = Some(entry);
+        }
+        match self.leave_action.take() {
+            Some(LeaveAction::Open(target)) => {
+                self.request_scene_open(target);
+                if self.pending_scene_open.is_none() {
+                    self.pending_previous_scene = None;
+                }
+            }
+            Some(LeaveAction::Project(action)) => {
+                if action == ProjectAction::Close {
+                    let result = std::env::current_exe()
+                        .and_then(|exe| std::process::Command::new(exe).spawn());
+                    if let Err(error) = result {
+                        self.set_status(format!("Could not open the project manager: {error}"));
+                        return;
+                    }
+                }
+                self.quit = true;
+            }
+            None => {}
+        }
+        self.leave_saved_path = None;
+    }
+
+    fn request_scene_open(&mut self, target: SceneOpenTarget) {
+        if self.simulation_state.get() != SimulationState::Stopped {
+            self.set_status("Stop the simulation before opening a scene.");
+            return;
+        }
+        if self.pending_scene_open.is_some() || self.scene_change_in_flight.is_some() {
+            self.set_status("Wait for the current scene to finish opening.");
+            return;
+        }
+        if self.play_after_build {
+            self.set_status("Wait for the current build and play request to finish.");
+            return;
+        }
+        self.start_build(false);
+        if self.build_receiver.is_some() {
+            self.pending_scene_open = Some(target);
+        }
+    }
+
+    fn queue_scene_open(&mut self, target: SceneOpenTarget) {
+        let forward = matches!(&target, SceneOpenTarget::File { back: false, .. });
+        let previous = if forward {
+            let Some(previous) = self.pending_previous_scene.take() else {
+                self.set_status("Cannot open the scene: the previous scene was not preserved.");
+                return;
+            };
+            Some(previous)
+        } else {
+            None
+        };
+        let (command, expected_message, pop_history, source_path) = match target {
+            SceneOpenTarget::File { path, .. } => {
+                let message = format!("Loaded scene '{}'", path.display());
+                let source_path = Some(path.clone());
+                (
+                    EditorCommand::LoadScene {
+                        path,
+                        preserved_roots: self.editor_roots.clone(),
+                    },
+                    message,
+                    false,
+                    source_path,
+                )
+            }
+            SceneOpenTarget::Previous(entry) => {
+                let source_path = entry.source_path.clone();
+                (
+                    EditorCommand::RestoreSceneAtSource {
+                        serialized: entry.serialized,
+                        source_path: entry.source_path,
+                        source_is_local: entry.source_is_local,
+                        preserved_roots: self.editor_roots.clone(),
+                    },
+                    "Previous scene restored".to_owned(),
+                    true,
+                    source_path,
+                )
+            }
+        };
+        self.scene_change_in_flight = Some(SceneChangeInFlight {
+            expected_message,
+            previous,
+            pop_history,
+            source_path,
+        });
+        self.pending_commands.borrow_mut().push(command);
+    }
+
     fn process_scene_tree_requests(&mut self, scene: &Scene) {
         let requests = self
             .scene_tree_widget
@@ -614,16 +1230,20 @@ impl EngineEditor {
                     widget.take_create_child_request(),
                     widget.take_delete_object_request(),
                     widget.take_reparent_request(),
+                    widget.take_scene_drop_request(),
+                    widget.take_make_local_request(),
+                    widget.take_open_linked_request(),
+                    widget.take_scene_back_request(),
                 )
             });
-        if let Some((true, _, _, _)) = requests {
+        if let Some((true, _, _, _, _, _, _, _)) = requests {
             self.pending_commands
                 .borrow_mut()
                 .push(EditorCommand::CreateRootObject {
                     name: "New Object".to_owned(),
                 });
         }
-        if let Some((_, Some(identity), _, _)) = requests
+        if let Some((_, Some(identity), _, _, _, _, _, _)) = requests
             && let Some(parent) = scene.find_object_by_identity(identity)
         {
             self.pending_commands
@@ -635,15 +1255,15 @@ impl EngineEditor {
                     position: Vector3::new(0.0, 0.0, 0.0),
                 });
         }
-        if let Some((_, _, Some(identity), _)) = requests
+        if let Some((_, _, Some(identity), _, _, _, _, _)) = requests
             && let Some(object) = scene.find_object_by_identity(identity)
         {
             self.pending_commands
                 .borrow_mut()
                 .push(EditorCommand::DestroyObject(object));
         }
-        if let Some((_, _, _, Some((identity, parent_identity)))) = requests
-            && let Some(object) = scene.find_object_by_identity(identity)
+        if let Some((_, _, _, Some((identity, parent_identity)), _, _, _, _)) = &requests
+            && let Some(object) = scene.find_object_by_identity(*identity)
         {
             let new_parent =
                 parent_identity.and_then(|parent| scene.find_object_by_identity(parent));
@@ -652,6 +1272,26 @@ impl EngineEditor {
                     .borrow_mut()
                     .push(EditorCommand::ReparentObject { object, new_parent });
             }
+        }
+        if let Some((_, _, _, _, Some((path, identity)), _, _, _)) = &requests
+            && let Some(object) = scene.find_object_by_identity(*identity)
+        {
+            self.pending_commands.borrow_mut().push(EditorCommand::InstantiatePrefab {
+                parent: object,
+                prefab_path: path.clone(),
+            });
+        }
+        if let Some((_, _, _, _, _, Some(identity), _, _)) = &requests
+            && let Some(instance) = scene.find_object_by_identity(*identity)
+        {
+            self.pending_commands.borrow_mut().push(EditorCommand::MakePrefabLocal { instance });
+        }
+        if let Some((_, _, _, _, _, _, Some(path), _)) = &requests {
+            self.begin_leave(LeaveAction::Open(SceneOpenTarget::File { path: PathBuf::from(path), back: false }));
+        } else if let Some((_, _, _, _, _, _, _, true)) = requests
+            && let Some(target) = self.scene_back_target(scene)
+        {
+            self.begin_leave(LeaveAction::Open(target));
         }
     }
 
@@ -672,6 +1312,7 @@ impl EngineEditor {
         };
         if let Some((identity, name)) = rename
             && let Some(object) = scene.find_object_by_identity(identity)
+            && object.name() != name
         {
             self.pending_commands
                 .borrow_mut()
@@ -700,7 +1341,7 @@ impl EngineEditor {
         }
     }
 
-    fn process_file_explorer_request(&mut self) {
+    fn process_file_explorer_request(&mut self, scene: &Scene) {
         let requests = self
             .file_explorer_widget
             .as_ref()
@@ -709,11 +1350,38 @@ impl EngineEditor {
                 (
                     widget.take_mesh_asset_request(),
                     widget.take_prefab_asset_request(),
+                    widget.take_main_scene_request(),
+                    widget.take_open_scene_request(),
+                    widget.take_save_object_request(),
                 )
             });
-        let Some((mesh_asset, prefab_asset)) = requests else {
+        let Some((mesh_asset, prefab_asset, main_scene, open_scene, save_object)) = requests else {
             return;
         };
+        if let Some((identity, directory)) = save_object {
+            if self.simulation_state.get() != SimulationState::Stopped {
+                self.set_status("Stop the simulation before saving an object as a scene.");
+            } else if let Some(object) = scene.find_object_by_identity(identity) {
+                let name = object.name().replace(['/', '\\'], "_");
+                self.scene_file_path = PathBuf::from(directory)
+                    .join(format!("{name}.fscn"))
+                    .to_string_lossy().into_owned();
+                self.scene_save_object = Some(object);
+                self.confirm_scene_overwrite = false;
+                self.scene_file_action.set(Some(SceneFileAction::SaveObject));
+            } else {
+                self.set_status("Cannot find the dragged object.");
+            }
+        }
+        if let Some(path) = main_scene {
+            self.set_main_scene(path);
+        }
+        if let Some(path) = open_scene {
+            self.begin_leave(LeaveAction::Open(SceneOpenTarget::File {
+                path: PathBuf::from(path),
+                back: false,
+            }));
+        }
         if mesh_asset.is_none() && prefab_asset.is_none() {
             return;
         }
@@ -733,6 +1401,19 @@ impl EngineEditor {
                 parent: object,
                 prefab_path,
             });
+        }
+    }
+
+    fn set_main_scene(&mut self, path: String) {
+        if self.game_settings != self.draft_game_settings {
+            self.set_status("Apply or revert unsaved Game Settings before setting the main scene.");
+        } else if let Some(mut settings) = self.game_settings.clone() {
+            settings.startup_scene = StartupScene::File(path);
+            self.pending_commands
+                .borrow_mut()
+                .push(EditorCommand::SetProjectSettings(settings));
+        } else {
+            self.set_status("Game Settings are not available yet.");
         }
     }
 
@@ -807,17 +1488,15 @@ impl EngineEditor {
                 SimulationState::Running => {}
                 SimulationState::Paused => self.simulation_state.set(SimulationState::Running),
                 SimulationState::Stopped => {
-                    match scene.serialize_excluding_roots(&self.editor_roots) {
-                        Ok(snapshot) => {
-                            self.play_snapshot = Some(snapshot);
-                            self.enable_game_viewport_scene_scope(scene);
-                            self.disable_editor_viewport();
-                            self.simulation_state.set(SimulationState::Running);
-                        }
-                        Err(error) => {
-                            self.set_status(format!("Could not start simulation: {error}"));
-                        }
+                    if self.pending_scene_open.is_some() || self.scene_change_in_flight.is_some() {
+                        self.set_status("Wait for the scene to finish opening before playing.");
+                        return;
                     }
+                    if !self.can_start_simulation(scene) {
+                        self.set_status("TAA supports only one active game viewport.");
+                        return;
+                    }
+                    self.start_build(true);
                 }
             },
             PlaybackAction::Pause => {
@@ -826,6 +1505,7 @@ impl EngineEditor {
                 }
             }
             PlaybackAction::Stop => {
+                self.play_after_build = false;
                 self.simulation_state.set(SimulationState::Stopped);
                 self.disable_game_viewport_scene_scope();
                 self.enable_editor_viewport();
@@ -841,39 +1521,370 @@ impl EngineEditor {
         }
     }
 
+    fn can_start_simulation(&self, scene: &Scene) -> bool {
+        let viewports = self.game_viewports(scene);
+        !self.game_settings.as_ref().is_some_and(|settings| {
+            settings.anti_aliasing == AntiAliasing::Taa
+                && viewports.len() > 1
+                && !viewports.iter().any(|object| {
+                    object
+                        .component_status::<ViewportScene>()
+                        .is_some_and(|status| status.is_active())
+                })
+        })
+    }
+
+    fn start_simulation(&mut self, scene: &Scene) {
+        if !self.can_start_simulation(scene) {
+            self.set_status("TAA supports only one active game viewport.");
+            return;
+        }
+        let was_clean = !self.scene_has_unsaved_changes(scene);
+        match scene.serialize_excluding_roots(&self.editor_roots) {
+            Ok(snapshot) => {
+                self.play_snapshot = Some(snapshot);
+                self.restore_clean_baseline_after_play = was_clean;
+                self.enable_game_viewport_scene_scope(scene);
+                self.disable_editor_viewport();
+                self.simulation_state.set(SimulationState::Running);
+            }
+            Err(error) => self.set_status(format!("Could not start simulation: {error}")),
+        }
+    }
+
+    fn start_build(&mut self, play_after_build: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.export_receiver.is_some() {
+            self.set_status("Wait for the export to finish before building.");
+            return;
+        }
+        if self.simulation_state.get() != SimulationState::Stopped {
+            self.set_status("Stop the simulation before building.");
+            return;
+        }
+        if self.build_receiver.is_some() {
+            self.play_after_build |= play_after_build;
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(original_engine) = self.engine_library_fingerprint else {
+                self.set_status(
+                    "Cannot build because the running engine library could not be inspected.",
+                );
+                return;
+            };
+            let (sender, receiver) = mpsc::channel();
+            let (progress_sender, progress_receiver) = mpsc::channel();
+            let project = self.project_root.clone();
+            let engine = self.engine_root.clone();
+            match std::thread::Builder::new()
+                .name("project-build".to_owned())
+                .spawn(move || {
+                    let result = project_build::build_project_with_progress(
+                        &engine,
+                        &project,
+                        original_engine,
+                        &mut |line| {
+                            let _ = progress_sender.send(line.to_owned());
+                        },
+                    )
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(result);
+                }) {
+                Ok(_) => {
+                    self.build_receiver = Some(receiver);
+                    self.build_progress = Some(progress_receiver);
+                    self.play_after_build = play_after_build;
+                    self.set_status("Building project...");
+                }
+                Err(error) => self.set_status(format!("Could not start project build: {error}")),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = play_after_build;
+            self.set_status("Project builds are unavailable in the browser.");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_export_dialog(&mut self, ui: &mut egui::Ui) {
+        if !self.export_open.get() {
+            return;
+        }
+        let mut open = true;
+        let mut submit = false;
+        egui::Window::new("Export Game")
+            .open(&mut open)
+            .collapsible(false)
+            .show(ui.ctx(), |ui| {
+                let previous_target = self.export_target;
+                egui::ComboBox::from_label("Platform")
+                    .selected_text(format!("{:?} (x86-64)", self.export_target))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.export_target, project_export::ExportTarget::Linux, "Linux (x86-64)");
+                        ui.selectable_value(&mut self.export_target, project_export::ExportTarget::Windows, "Windows (x86-64)");
+                    });
+                if self.export_target != previous_target {
+                    self.confirm_export_replace = false;
+                }
+                let destination = self.project_root.join("export").join(self.export_target.folder());
+                ui.label(format!("Export folder: {}", destination.display()));
+                if destination.exists() {
+                    ui.checkbox(&mut self.confirm_export_replace, "Replace the existing export folder and all of its contents");
+                }
+                ui.weak("Export uses the saved project settings, main scene, and assets. Save changes first.");
+                if self.simulation_state.get() != SimulationState::Stopped {
+                    ui.weak("Stop the simulation before exporting.");
+                }
+                if self.build_receiver.is_some() || self.export_receiver.is_some() {
+                    ui.weak("Wait for the current build or export to finish.");
+                }
+                submit = ui.add_enabled(
+                    (!destination.exists() || self.confirm_export_replace)
+                        && self.simulation_state.get() == SimulationState::Stopped
+                        && self.build_receiver.is_none()
+                        && self.export_receiver.is_none(),
+                    egui::Button::new("Export"),
+                ).clicked();
+            });
+        self.export_open.set(open);
+        if !open {
+            self.confirm_export_replace = false;
+        }
+        if submit {
+            let project = self.project_root.clone();
+            let engine = self.engine_root.clone();
+            let target = self.export_target;
+            let replace = self.confirm_export_replace;
+            self.confirm_export_replace = false;
+            let (sender, receiver) = mpsc::channel();
+            let (progress_sender, progress_receiver) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("project-export".to_owned())
+                .spawn(move || {
+                    let result = project_export::ExportTarget::destination(&project, target)
+                        .and_then(|destination| {
+                            project_export::export_with_progress(
+                                &engine,
+                                &project,
+                                &destination,
+                                target,
+                                replace,
+                                &mut |line| {
+                                    let _ = progress_sender.send(line.to_owned());
+                                },
+                            )
+                        })
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(result);
+                }) {
+                Ok(_) => {
+                    self.export_receiver = Some(receiver);
+                    self.export_progress = Some(progress_receiver);
+                    self.export_open.set(false);
+                    self.set_status("Exporting project...");
+                }
+                Err(error) => self.set_status(format!("Could not start export: {error}")),
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_export(&mut self) {
+        if let Some(progress) = &self.export_progress {
+            for line in progress.try_iter() {
+                self.push_console_line(&line);
+            }
+        }
+        match self.export_receiver.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => {
+                self.export_receiver = None;
+                let streamed = self.export_progress.take().is_some();
+                match result {
+                    Ok(output) => {
+                        let (summary, details) = output.split_once('\n').unwrap_or((&output, ""));
+                        if !streamed && !details.trim().is_empty() {
+                            self.push_console_line(details);
+                        }
+                        self.set_status(summary);
+                    }
+                    Err(error) => {
+                        if !streamed {
+                            self.push_console_line(&error);
+                        }
+                        self.set_status(format!(
+                            "Export failed: {}",
+                            error.lines().next().unwrap_or("Unknown error")
+                        ));
+                    }
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.export_receiver = None;
+                self.export_progress = None;
+                self.set_status("Export stopped unexpectedly.");
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    fn poll_build(&mut self, scene: &Scene) {
+        if let Some(progress) = &self.build_progress {
+            for line in progress.try_iter() {
+                self.push_console_line(&line);
+            }
+        }
+        let result = self.build_receiver.as_ref().map(Receiver::try_recv);
+        match result {
+            Some(Ok(result)) => {
+                self.build_receiver = None;
+                let streamed = self.build_progress.take().is_some();
+                let play = std::mem::take(&mut self.play_after_build);
+                let pending_scene = self.pending_scene_open.take();
+                match result {
+                    Ok((output, engine_changed)) => {
+                        if !streamed && !output.trim().is_empty() {
+                            self.push_console_line(&output);
+                        }
+                        if engine_changed {
+                            self.pending_previous_scene = None;
+                            self.set_status("Build succeeded, but the engine library changed. Restart the editor before running the new build.");
+                            return;
+                        }
+                        match self.load_project_scripts() {
+                            Ok(count) => self.finish_loaded_build(scene, pending_scene, play, count),
+                            Err(error) => {
+                                self.pending_previous_scene = None;
+                                self.set_status(format!(
+                                    "Build succeeded, but scripts could not be loaded: {error}"
+                                ));
+                            }
+                        }
+
+                    }
+                    Err(error) => {
+                        self.pending_previous_scene = None;
+                        if !streamed {
+                            self.push_console_line(&error);
+                        }
+                        self.set_status(error.lines().next().unwrap_or("Build failed."));
+                    }
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.build_receiver = None;
+                self.build_progress = None;
+                self.play_after_build = false;
+                self.pending_scene_open = None;
+                self.pending_previous_scene = None;
+                self.set_status("Project build stopped unexpectedly.");
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    fn finish_loaded_build(
+        &mut self,
+        scene: &Scene,
+        pending_scene: Option<SceneOpenTarget>,
+        play: bool,
+        count: usize,
+    ) {
+        if let Some(target) = pending_scene {
+            self.set_status(format!(
+                "Build succeeded; loaded {count} script component(s). Opening scene..."
+            ));
+            self.queue_scene_open(target);
+        } else {
+            match script_runtime::validate_scene_scripts(scene) {
+                Ok(()) => {
+                    self.set_status(format!(
+                        "Build succeeded; loaded {count} script component(s)."
+                    ));
+                    if play {
+                        self.start_simulation(scene);
+                    }
+                }
+                Err(error) => self.set_status(format!("Build succeeded, but {error}")),
+            }
+        }
+    }
+
     fn disable_editor_viewport(&self) {
         if let Some(viewport) = &self.editor_viewport {
             viewport.remove_component::<Viewport>();
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_project_scripts(&self) -> Result<usize, String> {
+        let engine_root = &self.engine_root;
+        let _lock =
+            project_build::try_lock_builds(engine_root).map_err(|error| format!("{error:#}"))?;
+        let fingerprint = self
+            .engine_library_fingerprint
+            .ok_or_else(|| "The running engine library could not be inspected.".to_owned())?;
+        if project_build::fingerprint(&project_build::engine_library(engine_root))
+            .map_err(|error| format!("{error:#}"))?
+            != fingerprint
+        {
+            return Err("The engine library changed; restart the editor.".to_owned());
+        }
+        let path = project_build::cached_scripts(&self.project_root, fingerprint, engine_root)
+            .map_err(|error| format!("{error:#}"))?;
+        script_runtime::load_library(engine_root, &path)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn load_project_scripts(&self) -> Result<usize, String> {
+        Err("Runtime Rust script loading is unavailable in the browser.".to_owned())
+    }
+
     fn enable_editor_viewport(&self) {
         if let Some(viewport) = &self.editor_viewport
             && viewport.component_status::<Viewport>().is_none()
         {
-            viewport.add_component(Viewport::new());
+            viewport.add_component(Viewport::for_target(viewport));
         }
     }
 
-    fn enable_game_viewport_scene_scope(&mut self, scene: &Scene) {
+    fn game_viewports(&self, scene: &Scene) -> Vec<Object> {
         let Some(editor_viewport) = &self.editor_viewport else {
-            return;
+            return Vec::new();
         };
-        let is_game_viewport = |object: &Object| {
-            object
-                .component_status::<Viewport>()
-                .is_some_and(|status| status.is_active())
-                && !object.is_same_object(editor_viewport)
-        };
-        if scene.descendants().any(|object| {
-            is_game_viewport(&object)
-                && object
-                    .component_status::<ViewportScene>()
+        scene
+            .descendants()
+            .filter(|object| {
+                object
+                    .component_status::<Viewport>()
                     .is_some_and(|status| status.is_active())
+                    && object
+                        .get_component::<Viewport>()
+                        .and_then(|viewport| {
+                            viewport.target().and_then(|target| target.resolve(object))
+                        })
+                        .is_some_and(|target| {
+                            target.get_component::<EguiWidget>().is_some_and(|widget| {
+                                matches!(widget.kind(), EguiWidgetKind::Viewport { .. })
+                            })
+                        })
+                    && !object.is_same_object(editor_viewport)
+            })
+            .collect()
+    }
+
+    fn enable_game_viewport_scene_scope(&mut self, scene: &Scene) {
+        let viewports = self.game_viewports(scene);
+        if viewports.iter().any(|object| {
+            object
+                .component_status::<ViewportScene>()
+                .is_some_and(|status| status.is_active())
         }) {
             return;
         }
-        if let Some(viewport) = scene.descendants().find(is_game_viewport) {
+        if let [viewport] = viewports.as_slice() {
             viewport.add_component(ViewportScene);
             self.game_viewport_scene_scope = Some(viewport.clone_handle());
         }
@@ -903,9 +1914,7 @@ impl EngineEditor {
         self.editor_camera_pitch =
             (self.editor_camera_pitch - cursor_delta.y * 0.003).clamp(-1.5533, 1.5533);
 
-        let scroll = scroll_delta.clamp(-10.0, 10.0);
-        self.editor_camera_speed =
-            (self.editor_camera_speed * (scroll * 0.2).exp()).clamp(0.5, 1000.0);
+        self.adjust_editor_camera_speed(scroll_delta);
 
         let rotation = Quaternion::from_angle_y(Rad(self.editor_camera_yaw))
             * Quaternion::from_angle_x(Rad(self.editor_camera_pitch));
@@ -946,77 +1955,390 @@ impl EngineEditor {
         }
     }
 
+    fn adjust_editor_camera_speed(&mut self, scroll_delta: f32) {
+        if self.simulation_state.get() == SimulationState::Stopped
+            && self.editor_camera.is_some()
+            && scroll_delta.is_finite()
+        {
+            let scroll = scroll_delta.clamp(-500.0, 500.0);
+            self.editor_camera_speed =
+                (self.editor_camera_speed * (scroll * 0.01).exp()).clamp(0.5, 1000.0);
+        }
+    }
+
     fn draw_game_settings(&mut self, ui: &mut egui::Ui) {
         let mut open = self.game_settings_open.get();
         if !open {
             return;
         }
+        let Some(draft) = &mut self.draft_game_settings else {
+            return;
+        };
         let mut apply = false;
         let mut revert = false;
         egui::Window::new("Game Settings")
             .open(&mut open)
-            .resizable(false)
+            .default_width(420.0)
             .show(ui, |ui| {
-                ui.label("Chunk size in world units; set to 0 to disable chunking.");
+                let max_height = (ui.ctx().content_rect().height() - 150.0).max(80.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .show(ui, |ui| {
+                        ui.heading("Startup");
+                        let mut scene_kind = match &draft.startup_scene {
+                            StartupScene::GameDefault => 0,
+                            StartupScene::None => 1,
+                            StartupScene::File(_) => 2,
+                        };
+                        let previous_scene_kind = scene_kind;
+                        egui::ComboBox::from_id_salt("startup scene kind")
+                            .selected_text(["Game default", "No scene", "Scene file"][scene_kind])
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut scene_kind, 0, "Game default");
+                                ui.selectable_value(&mut scene_kind, 1, "No scene");
+                                ui.selectable_value(&mut scene_kind, 2, "Scene file");
+                            });
+                        if scene_kind != previous_scene_kind {
+                            draft.startup_scene = match scene_kind {
+                                0 => StartupScene::GameDefault,
+                                1 => StartupScene::None,
+                                _ => StartupScene::File(self.scene_file_path.clone()),
+                            };
+                        }
+                        if let StartupScene::File(path) = &mut draft.startup_scene {
+                            ui.horizontal(|ui| {
+                                ui.label("Scene path");
+                                ui.text_edit_singleline(path);
+                            });
+                        }
+                        ui.weak("Startup scene and window settings apply on the next launch.");
+                        ui.horizontal(|ui| {
+                            ui.label("Window size");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.window.width)
+                                    .range(1..=u32::MAX)
+                                    .prefix("W "),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut draft.window.height)
+                                    .range(1..=u32::MAX)
+                                    .prefix("H "),
+                            );
+                        });
+                        egui::ComboBox::from_id_salt("game window mode")
+                            .selected_text(format!("{:?}", draft.window.mode))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut draft.window.mode,
+                                    WindowMode::Windowed,
+                                    "Windowed",
+                                );
+                                ui.selectable_value(
+                                    &mut draft.window.mode,
+                                    WindowMode::Fullscreen,
+                                    "Fullscreen",
+                                );
+                            });
+                        ui.separator();
+                        ui.heading("Rendering");
+                        egui::ComboBox::from_id_salt("game anti-aliasing")
+                            .selected_text(format!("{:?}", draft.anti_aliasing))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    AntiAliasing::None,
+                                    AntiAliasing::Msaa2x,
+                                    AntiAliasing::Msaa4x,
+                                    AntiAliasing::Msaa8x,
+                                    AntiAliasing::Msaa16x,
+                                    AntiAliasing::Fxaa,
+                                    AntiAliasing::Taa,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut draft.anti_aliasing,
+                                        mode,
+                                        format!("{mode:?}"),
+                                    );
+                                }
+                            });
+                        ui.weak("TAA supports one active viewport.");
+                        ui.horizontal(|ui| {
+                            ui.label("Chunk render distance");
+                            ui.add(egui::DragValue::new(&mut draft.chunk_render_distance));
+                        });
+                        ui.separator();
+                        ui.heading("World and physics");
+                        ui.label("Chunk size in world units; set to 0 to disable chunking.");
+                        ui.horizontal(|ui| {
+                            ui.label("2D");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.chunk_size_2d)
+                                    .speed(0.1)
+                                    .range(0.0..=f32::MAX),
+                            );
+                            ui.label("3D");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.chunk_size_3d)
+                                    .speed(0.1)
+                                    .range(0.0..=f32::MAX),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Fixed update Hz");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.fixed_update_hz)
+                                    .range(1..=u32::MAX),
+                            );
+                        });
+                        for (label, gravity) in [
+                            ("2D gravity", draft.gravity_2d.as_mut_slice()),
+                            ("3D gravity", draft.gravity_3d.as_mut_slice()),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(label);
+                                for (axis, value) in ["X ", "Y ", "Z "].iter().zip(gravity) {
+                                    ui.add(egui::DragValue::new(value).speed(0.1).prefix(*axis));
+                                }
+                            });
+                        }
+                        if let Err(error) = draft.validate() {
+                            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                        }
+                    });
+                ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("2D");
-                    ui.add(
-                        egui::DragValue::new(&mut self.draft_chunk_size_2d)
-                            .speed(0.1)
-                            .range(0.0..=f32::MAX),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("3D");
-                    ui.add(
-                        egui::DragValue::new(&mut self.draft_chunk_size_3d)
-                            .speed(0.1)
-                            .range(0.0..=f32::MAX),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    apply = ui.button("Apply").clicked();
+                    apply = ui.button("Apply and Save").clicked();
                     revert = ui.button("Revert").clicked();
                 });
             });
         self.game_settings_open.set(open);
 
         if revert {
-            self.draft_chunk_size_2d = self.game_chunk_size_2d;
-            self.draft_chunk_size_3d = self.game_chunk_size_3d;
+            self.draft_game_settings = self.game_settings.clone();
         }
         if apply {
-            let chunk_size_2d = valid_chunk_size(self.draft_chunk_size_2d);
-            let chunk_size_3d = valid_chunk_size(self.draft_chunk_size_3d);
-            self.draft_chunk_size_2d = chunk_size_2d;
-            self.draft_chunk_size_3d = chunk_size_3d;
-            if chunk_size_2d != self.game_chunk_size_2d || chunk_size_3d != self.game_chunk_size_3d
-            {
-                self.game_chunk_size_2d = chunk_size_2d;
-                self.game_chunk_size_3d = chunk_size_3d;
+            let settings = self.draft_game_settings.as_ref().unwrap();
+            if let Err(error) = settings.validate() {
+                self.set_status(format!("Cannot apply game settings: {error}"));
+            } else {
                 self.pending_commands
                     .borrow_mut()
-                    .push(EditorCommand::SetChunkSizes {
-                        chunk_size_2d,
-                        chunk_size_3d,
-                    });
+                    .push(EditorCommand::SetProjectSettings(settings.clone()));
+            }
+        }
+    }
+
+    fn draw_scene_file_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(action) = self.scene_file_action.get() else {
+            self.confirm_scene_overwrite = false;
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let title = match action {
+            SceneFileAction::Save => "Save Scene",
+            SceneFileAction::Load => "Load Scene",
+            SceneFileAction::SaveObject => "Save Object as Scene",
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .show(ui, |ui| {
+                ui.label("Scene file path (relative to the working directory or absolute):");
+                if ui.text_edit_singleline(&mut self.scene_file_path).changed() {
+                    self.confirm_scene_overwrite = false;
+                }
+                let path = self.scene_file_path.trim();
+                let valid_object_path = action != SceneFileAction::SaveObject
+                    || std::path::Path::new(path)
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("fscn"));
+                if path.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, "Enter a scene file path.");
+                } else if !valid_object_path {
+                    ui.colored_label(ui.visuals().error_fg_color, "Object scenes must use the .fscn extension.");
+                } else if action != SceneFileAction::Load && std::path::Path::new(path).exists() {
+                    ui.checkbox(&mut self.confirm_scene_overwrite, "Overwrite existing file");
+                }
+                let can_submit = !path.is_empty()
+                    && valid_object_path
+                    && self.simulation_state.get() == SimulationState::Stopped
+                    && (action == SceneFileAction::Load
+                        || !std::path::Path::new(path).exists()
+                        || self.confirm_scene_overwrite);
+                if self.simulation_state.get() != SimulationState::Stopped {
+                    ui.weak("Stop the simulation before saving or loading a scene.");
+                }
+                submit = ui
+                    .add_enabled(can_submit, egui::Button::new(title))
+                    .clicked();
+            });
+        if submit {
+            let path = PathBuf::from(self.scene_file_path.trim());
+            let command = match action {
+                SceneFileAction::Save => {
+                    if matches!(self.leave_save_state, Some(LeaveSaveState::ChoosingPath)) {
+                        self.queue_leave_scene_save(path);
+                        None
+                    } else {
+                        self.scene_save_in_flight = Some(path.clone());
+                        Some(EditorCommand::SaveSceneExcludingRoots {
+                            path,
+                            excluded_roots: self.editor_roots.clone(),
+                        })
+                    }
+                }
+                SceneFileAction::Load => {
+                    self.dialog_scene_open = Some(path);
+                    None
+                }
+                SceneFileAction::SaveObject => {
+                    let Some(object) = self.scene_save_object.take() else {
+                        self.set_status("The object to save is no longer available.");
+                        return;
+                    };
+                    Some(EditorCommand::SaveObjectScene { path, object })
+                }
+            };
+            if let Some(command) = command {
+                self.pending_commands.borrow_mut().push(command);
+            }
+            open = false;
+        }
+        if !open {
+            self.scene_file_action.set(None);
+            self.scene_save_object = None;
+            self.confirm_scene_overwrite = false;
+            if matches!(self.leave_save_state, Some(LeaveSaveState::ChoosingPath)) {
+                self.leave_save_state = None;
+            }
+        }
+    }
+
+    fn draw_leave_dialog(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        if let Some(action) = self.requested_project_action.take() {
+            self.begin_leave(LeaveAction::Project(action));
+        }
+        if self.leave_action.is_none() {
+            return;
+        }
+        if self.leave_save_state.is_some() {
+            return;
+        }
+        let scene_dirty = self.scene_has_unsaved_changes(scene);
+        let settings_dirty = matches!(self.leave_action, Some(LeaveAction::Project(_)))
+            && self.draft_game_settings != self.game_settings;
+        let mut busy = self.build_receiver.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        { busy |= self.export_receiver.is_some(); }
+        if !scene_dirty && !settings_dirty {
+            if busy {
+                self.set_status("Wait for the current build or export to finish.");
+                self.leave_action = None;
+            } else if self.simulation_state.get() != SimulationState::Stopped
+                && matches!(self.leave_action, Some(LeaveAction::Open(_)))
+            {
+                self.set_status("Stop the simulation before opening a scene.");
+                self.leave_action = None;
+            } else {
+                self.leave_ready = true;
+            }
+            return;
+        }
+        let action = self.leave_action.as_ref().unwrap();
+        let mut open = true;
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        egui::Window::new(match action {
+            LeaveAction::Project(ProjectAction::Close) => "Close Project",
+            LeaveAction::Project(ProjectAction::Quit) => "Quit",
+            LeaveAction::Open(_) => "Change Scene",
+        })
+        .open(&mut open)
+        .collapsible(false)
+        .show(ui.ctx(), |ui| {
+            ui.label("Save changes before continuing?");
+            if matches!(action, LeaveAction::Project(_)) {
+                ui.weak("Save also applies pending Game Settings changes.");
+            }
+            if busy {
+                ui.weak("Wait for the current build or export to finish.");
+            }
+            if self.simulation_state.get() != SimulationState::Stopped {
+                ui.weak("Stop the simulation (F8) before saving or quitting.");
+                busy = true;
+            }
+            ui.horizontal(|ui| {
+                save = ui.add_enabled(!busy, egui::Button::new("Save and continue")).clicked();
+                discard = ui
+                    .add_enabled(!busy, egui::Button::new("Discard and continue"))
+                    .clicked();
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if !open || cancel {
+            self.leave_action = None;
+            self.leave_saved_path = None;
+        } else if discard {
+            self.leave_ready = true;
+        } else if save {
+            if !scene_dirty && settings_dirty {
+                if let Some(settings) = self.draft_game_settings.clone() {
+                    self.leave_save_state = Some(LeaveSaveState::SavingSettings);
+                    self.pending_commands.borrow_mut().push(EditorCommand::SetProjectSettings(settings));
+                }
+                return;
+            }
+            let saved_path = self.saved_scene_path.as_deref().or_else(|| {
+                scene.source_is_local().then(|| scene.source_path()).flatten()
+            });
+            if let Some(path) = saved_path {
+                self.queue_leave_scene_save(path.to_owned());
+            } else {
+                self.scene_file_path = scene.source_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "res/scene.fscn".to_owned());
+                self.confirm_scene_overwrite = false;
+                self.leave_save_state = Some(LeaveSaveState::ChoosingPath);
+                self.scene_file_action.set(Some(SceneFileAction::Save));
             }
         }
     }
 }
 
-fn valid_chunk_size(chunk_size: f32) -> f32 {
-    if chunk_size.is_finite() {
-        chunk_size.max(0.0)
-    } else {
-        0.0
-    }
-}
-
 impl Game for EngineEditor {
+    const WINDOW_TITLE: &'static str = "Fractal Editor";
     const DEFAULT_WINDOW_SETTINGS: WindowSettings = WindowSettings::windowed(1920, 1080);
     const ANTI_ALIASING: engine::core::render::AntiAliasing =
         engine::core::render::AntiAliasing::Fxaa;
+
+    fn should_quit(&self) -> bool {
+        self.quit
+    }
+
+    fn request_close(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.simulation_state.get() == SimulationState::Running {
+                self.simulation_state.set(SimulationState::Paused);
+            }
+            self.begin_leave(LeaveAction::Project(ProjectAction::Quit));
+            false
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
+    }
+
+    fn startup_scene_load_failed(&mut self, error: anyhow::Error) -> Result<()> {
+        let message = format!("Could not load the startup scene: {error:#}");
+        self.set_status(message.clone());
+        self.startup_scene_error = Some(message);
+        Ok(())
+    }
 
     fn simulation_state(&self) -> SimulationState {
         self.simulation_state.get()
@@ -1029,17 +2351,14 @@ impl Game for EngineEditor {
         _physics_2d: &PhysicsWorld2D,
         _physics_3d: &PhysicsWorld3D,
     ) -> Result<()> {
-        self.game_chunk_size_2d = <Self as Game>::CHUNK_SIZE_2D;
-        self.game_chunk_size_3d = <Self as Game>::CHUNK_SIZE_3D;
-        self.draft_chunk_size_2d = self.game_chunk_size_2d;
-        self.draft_chunk_size_3d = self.game_chunk_size_3d;
-
         let initial_selection = scene.objects().find(|root| {
             root.name() != EDITOR_UI_ROOT_NAME && root.name() != EDITOR_VIEWPORT_ROOT_NAME
         });
         let mut viewport = scene.create_object(EDITOR_VIEWPORT_ROOT_NAME);
-        viewport.add_component(Viewport::new());
+        viewport.add_component(Viewport::for_target(&viewport));
         viewport.add_component(ViewportScene);
+        viewport.add_component(EditorGizmoViewport);
+        viewport.add_component(EguiWidget::viewport());
         viewport.add_component(WorldEnvironment::new());
         let editor_camera = viewport.create_object("Editor Camera");
         let mut camera_transform = Transform3D::new();
@@ -1052,12 +2371,36 @@ impl Game for EngineEditor {
         self.editor_camera_speed = 6.0;
         self.editor_roots.push(viewport.clone_handle());
         self.create_editor_ui(scene);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.initialize_editor_options();
         *self.selected_object.borrow_mut() = initial_selection;
+        self.capture_scene_baseline(scene, scene.source_path().is_some());
         Ok(())
+    }
+
+    fn scene_changed(&mut self, scene: &Scene) {
+        if std::mem::take(&mut self.refresh_scene_baseline) {
+            self.capture_scene_baseline(scene, self.saved_scene_path.is_some() || scene.source_path().is_some());
+        }
+    }
+
+    fn editor_scene_saved(&mut self, scene: &Scene, _path: &std::path::Path) {
+        self.capture_scene_baseline(scene, true);
     }
 
     fn take_editor_commands(&mut self) -> Vec<EditorCommand> {
         std::mem::take(&mut *self.pending_commands.borrow_mut())
+    }
+
+    fn project_settings_changed(&mut self, settings: &ProjectSettings) {
+        self.game_settings = Some(settings.clone());
+        self.draft_game_settings = Some(settings.clone());
+        if let Some(error) = self.startup_scene_error.take() {
+            self.set_status(error);
+            if let StartupScene::File(path) = &settings.startup_scene {
+                self.request_scene_open(SceneOpenTarget::File { path: path.into(), back: true });
+            }
+        }
     }
 
     fn editor_object_created(&mut self, object: &Object) {
@@ -1065,8 +2408,60 @@ impl Game for EngineEditor {
     }
 
     fn editor_command_result(&mut self, message: &str, result: Result<(), String>) {
+        if self.scene_save_in_flight.as_ref().is_some_and(|path| message == format!("Saved scene '{}'", path.display())) {
+            let path = self.scene_save_in_flight.take().unwrap();
+            if result.is_ok() {
+                self.saved_scene_path = Some(path);
+            }
+        }
+        let is_leave_save_result = match &self.leave_save_state {
+            Some(LeaveSaveState::SavingScene { expected_message, .. }) => expected_message == message,
+            Some(LeaveSaveState::SavingSettings) => message == "Game settings updated",
+            _ => false,
+        };
+        if is_leave_save_result {
+            let step = self.leave_save_state.take().unwrap();
+            if result.is_ok() {
+                match step {
+                    LeaveSaveState::SavingScene { path, .. } => {
+                        self.leave_saved_path = Some(path);
+                        if matches!(self.leave_action, Some(LeaveAction::Project(_)))
+                            && self.draft_game_settings != self.game_settings
+                            && let Some(settings) = self.draft_game_settings.clone()
+                        {
+                            self.leave_save_state = Some(LeaveSaveState::SavingSettings);
+                            self.pending_commands.borrow_mut().push(EditorCommand::SetProjectSettings(settings));
+                        } else {
+                            self.leave_ready = true;
+                        }
+                    }
+                    LeaveSaveState::SavingSettings => self.leave_ready = true,
+                    LeaveSaveState::ChoosingPath => unreachable!(),
+                }
+            }
+        }
+        if self.scene_change_in_flight.as_ref().is_some_and(|change| change.expected_message == message) {
+            let change = self.scene_change_in_flight.take().unwrap();
+            if result.is_ok() {
+                self.refresh_scene_baseline = true;
+                self.saved_scene_path = None;
+                self.scene_file_path = change.source_path.as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "res/scene.fscn".to_owned());
+                if change.pop_history {
+                    self.scene_history.pop();
+                }
+                if let Some(previous) = change.previous {
+                    self.scene_history.push(previous);
+                }
+                *self.selected_object.borrow_mut() = None;
+            }
+        }
         if message == "Scene restored" && result.is_ok() {
             self.play_snapshot = None;
+            if std::mem::take(&mut self.restore_clean_baseline_after_play) {
+                self.refresh_scene_baseline = true;
+            }
             *self.selected_object.borrow_mut() = self.scene_tree_root.clone();
         }
         let status = match result {
@@ -1077,17 +2472,39 @@ impl Game for EngineEditor {
         *self.status.borrow_mut() = status;
     }
 
-    fn egui_viewport_rect(&self) -> Option<egui::Rect> {
-        self.viewport_rect
-    }
-
     fn update(
         &mut self,
         _scene: &Scene,
-        _input: &Input,
+        input: &Input,
         delta: Duration,
         diagnostics: &engine::FrameDiagnostics,
     ) {
+        let current_render = EditorRenderOptions {
+            wireframe: diagnostics.wireframe_enabled,
+            colliders: diagnostics.collider_view_enabled,
+            overlay: diagnostics.wireframe_overlay_enabled,
+            gizmos: diagnostics.gizmos_enabled,
+        };
+        if std::mem::take(&mut self.restore_render_options) {
+            for enabled in [false, true] {
+                for (mode, current, desired) in [
+                    (RenderMode::Wireframe, current_render.wireframe, self.render_options.wireframe),
+                    (RenderMode::ColliderView, current_render.colliders, self.render_options.colliders),
+                    (RenderMode::WireframeOverlay, current_render.overlay, self.render_options.overlay),
+                    (RenderMode::Gizmos, current_render.gizmos, self.render_options.gizmos),
+                ] {
+                    if current != desired && desired == enabled {
+                        self.pending_commands.borrow_mut().push(EditorCommand::ToggleRenderMode(mode));
+                    }
+                }
+            }
+        } else {
+            self.render_options = current_render;
+        }
+        self.update_playback_shortcut(
+            input.was_key_just_pressed(winit::keyboard::KeyCode::F5),
+            input.was_key_just_pressed(winit::keyboard::KeyCode::F8),
+        );
         self.frame_delta = delta;
         if let Some(performance) = self.frame_performance.record(delta, diagnostics.fps)
             && let Some(console_widget) = &self.console_widget
@@ -1100,6 +2517,7 @@ impl Game for EngineEditor {
                 RenderMode::Wireframe => diagnostics.wireframe_enabled,
                 RenderMode::ColliderView => diagnostics.collider_view_enabled,
                 RenderMode::WireframeOverlay => diagnostics.wireframe_overlay_enabled,
+                RenderMode::Gizmos => diagnostics.gizmos_enabled,
             };
             if let Some(mut widget) = button.get_component_mut::<EguiWidget>() {
                 widget.set_toggle_button_selected(selected);
@@ -1108,11 +2526,60 @@ impl Game for EngineEditor {
     }
 
     fn egui_ui(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.initialize_panel_layout(ui.ctx());
+        let asset_dialog_open = self.file_explorer_widget.as_ref()
+            .and_then(|browser| browser.get_component::<EguiWidget>())
+            .is_some_and(|widget| widget.asset_delete_dialog_open());
+        let shortcuts_enabled = self.leave_action.is_none()
+            && self.scene_file_action.get().is_none()
+            && !self.game_settings_open.get()
+            && self.pending_scene_open.is_none()
+            && self.scene_change_in_flight.is_none()
+            && !asset_dialog_open;
+        let (save_shortcut, rename_shortcut, delete_shortcut) = ui.input(|input| {
+            (
+                input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.shift
+                    && input.key_pressed(egui::Key::S),
+                !input.modifiers.any() && input.key_pressed(egui::Key::F2),
+                !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command
+                    && input.key_pressed(egui::Key::Delete),
+            )
+        });
+        if shortcuts_enabled && save_shortcut {
+            self.requested_save.set(true);
+        }
+        let editing_shortcuts = shortcuts_enabled
+            && self.simulation_state.get() == SimulationState::Stopped
+            && !ui.ctx().text_edit_focused();
+        let asset_browser_focused = self.file_explorer_widget.as_ref()
+            .and_then(|browser| browser.get_component::<EguiWidget>())
+            .is_some_and(|widget| widget.asset_browser_has_focus());
+        if editing_shortcuts && rename_shortcut && !asset_browser_focused
+            && self.selected_object.borrow().is_some()
+            && let Some(inspector) = &self.inspector_widget
+            && let Some(mut widget) = inspector.get_component_mut::<EguiWidget>()
+        {
+            widget.request_rename_focus();
+        }
         self.viewport_rect = None;
         if let Some(inspector) = &self.inspector_widget
             && let Some(mut widget) = inspector.get_component_mut::<EguiWidget>()
         {
             widget.set_component_options(component_option_names());
+        }
+        let mut scene_title = self.saved_scene_path.as_deref().or_else(|| scene.source_path())
+            .and_then(|path| path.file_stem())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled Scene".to_owned());
+        if self.scene_has_unsaved_changes(scene) {
+            scene_title.push_str(" *");
+        }
+        let can_go_back = self.scene_back_target(scene).is_some();
+        if let Some(tree) = &self.scene_tree_widget
+            && let Some(mut widget) = tree.get_component_mut::<EguiWidget>()
+        {
+            widget.set_scene_tree_header(scene_title, can_go_back);
         }
         if self
             .selected_object
@@ -1139,15 +2606,86 @@ impl Game for EngineEditor {
         }
 
         let mut selected = self.selected_object.borrow().clone();
-        self.viewport_rect =
-            scene.egui_ui_with_editor_state(ui, &mut selected, self.scene_tree_root.as_ref());
+        if let Some(editor_ui) = &self.editor_ui_root {
+            self.viewport_rect = ui.add_enabled_ui(
+                self.leave_save_state.is_none() && self.pending_scene_open.is_none()
+                    && self.scene_change_in_flight.is_none(),
+                |ui| scene.egui_ui_in_editor(
+                    ui,
+                    &mut selected,
+                    self.scene_tree_root.as_ref(),
+                    editor_ui,
+                    self.editor_viewport.as_ref(),
+                ),
+            ).inner;
+        }
+        if self.simulation_state.get() == SimulationState::Stopped
+            && shortcuts_enabled
+            && let (Some(rect), Some(camera)) = (self.viewport_rect, self.editor_camera.as_ref())
+        {
+            self.transform_gizmos.show(ui.ctx(), rect, selected.as_ref(), camera);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.save_panel_layout(ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.save_editor_options(ui.ctx());
         self.draw_game_settings(ui);
+        self.draw_scene_file_dialog(ui);
+        if let Some(path) = self.dialog_scene_open.take() {
+            self.begin_leave(LeaveAction::Open(SceneOpenTarget::File { path, back: false }));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_export_dialog(ui);
+        if (self.leave_action.is_some() || self.requested_project_action.get().is_some())
+            && let Some(inspector) = &self.inspector_widget
+            && let Some(mut widget) = inspector.get_component_mut::<EguiWidget>()
+        {
+            widget.commit_pending_rename();
+        }
+        if self.leave_action.is_some() || self.requested_project_action.get().is_some() {
+            self.process_inspector_requests(scene);
+        }
+        self.draw_leave_dialog(ui, scene);
+        self.finish_leave(scene);
         *self.selected_object.borrow_mut() = selected;
+        if editing_shortcuts && delete_shortcut {
+            let mut asset_focused = false;
+            if let Some(browser) = &self.file_explorer_widget
+                && let Some(mut widget) = browser.get_component_mut::<EguiWidget>()
+                && widget.asset_browser_has_focus()
+            {
+                asset_focused = true;
+                widget.request_asset_delete(ui.input(|input| input.modifiers.shift));
+            }
+            if !asset_focused && !ui.input(|input| input.modifiers.shift)
+                && let Some(object) = self.selected_object.borrow().as_ref()
+                && scene.descendants().any(|candidate| candidate.is_same_object(object))
+                && !self.editor_roots.iter().any(|root| root.is_same_object(object))
+            {
+                self.pending_commands.borrow_mut().push(EditorCommand::DestroyObject(object.clone_handle()));
+            }
+        }
         self.process_scene_tree_requests(scene);
-        self.process_file_explorer_request();
+        self.process_file_explorer_request(scene);
         self.process_component_request();
+        let save_requested = self.requested_save.take();
+        if save_requested
+            && let Some(inspector) = &self.inspector_widget
+            && let Some(mut widget) = inspector.get_component_mut::<EguiWidget>()
+        {
+            widget.commit_pending_rename();
+        }
         self.process_inspector_requests(scene);
+        if save_requested {
+            self.save_current_scene(scene);
+        }
+        if self.requested_build.take() {
+            self.start_build(false);
+        }
         self.process_playback_action(scene);
+        self.poll_build(scene);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_export();
 
         let viewport_rect = self.viewport_rect;
         let (
@@ -1164,7 +2702,33 @@ impl Game for EngineEditor {
                 input.pointer.button_pressed(egui::PointerButton::Secondary),
                 input.pointer.hover_pos(),
                 input.pointer.delta(),
-                input.smooth_scroll_delta.y,
+                if input.smooth_scroll_delta.y == 0.0 {
+                    0.0
+                } else {
+                    input
+                        .raw
+                        .events
+                        .iter()
+                        .filter_map(|event| match event {
+                            egui::Event::MouseWheel {
+                                unit,
+                                delta,
+                                modifiers,
+                                ..
+                            } if !modifiers.ctrl && !modifiers.command => Some(
+                                delta.y
+                                    * match unit {
+                                        egui::MouseWheelUnit::Point => 1.0,
+                                        egui::MouseWheelUnit::Line => 40.0,
+                                        egui::MouseWheelUnit::Page => {
+                                            viewport_rect.map_or(0.0, |rect| rect.height())
+                                        }
+                                    },
+                            ),
+                            _ => None,
+                        })
+                        .sum()
+                },
                 [
                     input.key_down(egui::Key::W),
                     input.key_down(egui::Key::S),
@@ -1176,34 +2740,105 @@ impl Game for EngineEditor {
                 input.modifiers.shift,
             )
         });
+        let hovering_viewport =
+            viewport_rect.is_some_and(|rect| hover_position.is_some_and(|pos| rect.contains(pos)));
         if !secondary_down {
             self.editor_camera_looking = false;
-        } else if secondary_pressed
-            && viewport_rect
-                .is_some_and(|rect| hover_position.is_some_and(|pos| rect.contains(pos)))
-        {
+        } else if secondary_pressed && hovering_viewport {
             self.editor_camera_looking = true;
         }
+        let viewport_scroll = if hovering_viewport { scroll_delta } else { 0.0 };
         if self.editor_camera_looking {
             self.update_editor_camera(
                 Vector2::new(pointer_delta.x, pointer_delta.y),
-                scroll_delta,
+                viewport_scroll,
                 movement_keys,
                 shift,
             );
+        } else {
+            self.adjust_editor_camera_speed(viewport_scroll);
+        }
+        if self.simulation_state.get() == SimulationState::Stopped
+            && self.editor_camera.is_some()
+            && let Some(rect) = viewport_rect
+        {
+            egui::Area::new(egui::Id::unique("editor_camera_speed"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(rect.right_top() + egui::vec2(-8.0, 8.0))
+                .pivot(egui::Align2::RIGHT_TOP)
+                .movable(false)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.set_clip_rect(rect);
+                    editor_gizmos::TransformGizmos::overlay_frame(ui.style()).show(ui, |ui| {
+                        ui.label(format!("Camera speed: {:.2}", self.editor_camera_speed));
+                    });
+                });
         }
     }
 }
 
 fn main() -> Result<()> {
-    let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let script_library = script_runtime::built_library_path(&project_root);
-    if script_library.is_file()
-        && let Err(error) = script_runtime::load_latest(&project_root)
+    #[cfg(not(target_arch = "wasm32"))]
+    let engine_root = project_build::find_engine_root()?;
+    #[cfg(target_arch = "wasm32")]
+    let engine_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(not(target_arch = "wasm32"))]
+    let project_root = {
+        let mut args = std::env::args_os().skip(1);
+        match args.next() {
+            None => {
+                return engine::run_without_project_settings(project_manager::ProjectManager::new());
+            }
+            Some(flag) if flag == "--project" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--project requires a project folder"))?;
+                if args.next().is_some() {
+                    anyhow::bail!("Unexpected arguments after --project");
+                }
+                let path = project_manager::validate_project(std::path::Path::new(&path))?;
+                std::env::set_current_dir(&path)?;
+                path
+            }
+            Some(_) => anyhow::bail!("Usage: engine [--project <project-folder>]"),
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let project_root = engine_root.clone();
+    let mut editor = EngineEditor::default();
+    editor.project_root = project_root.clone();
+    editor.engine_root = engine_root.clone();
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        log::warn!("Could not load compiled Rust scripts: {error}");
+        let engine_library = project_build::engine_library(&engine_root);
+        match project_build::fingerprint(&engine_library) {
+            Ok(fingerprint) => editor.engine_library_fingerprint = Some(fingerprint),
+            Err(error) => {
+                eprintln!(
+                    "Could not inspect running engine library '{}': {error}",
+                    engine_library.display()
+                );
+                editor.set_status(
+                    "Could not inspect the engine library; project builds are disabled.",
+                );
+            }
+        }
+        let cached_scripts = editor
+            .engine_library_fingerprint
+            .map(|fingerprint| {
+                project_build::cached_scripts(&project_root, fingerprint, &engine_root)
+            })
+            .transpose()?;
+        if let Some(cached_scripts) = cached_scripts
+            && cached_scripts.is_file()
+            && let Err(error) = editor.load_project_scripts()
+        {
+            eprintln!("Could not load compiled Rust scripts: {error}");
+            editor.set_status(format!("Could not load compiled Rust scripts: {error}"));
+        }
     }
-    engine::run(EngineEditor::default())
+    engine::run(editor)
 }
 
 #[cfg(test)]
@@ -1213,15 +2848,1072 @@ mod tests {
     use cgmath::Vector2;
 
     use super::{
-        EngineEditor, FramePerformanceAccumulator, component_definitions,
+        EngineEditor, FramePerformanceAccumulator, SceneFileAction, component_definitions,
         plan_component_requirements,
     };
     use engine::core::{
-        components::viewport::{Viewport, ViewportScene},
+        components::{
+            ui::EguiWidget,
+            viewport::{Viewport, ViewportScene},
+        },
         scene::{ComponentType, Scene},
         transform::Transform3D,
     };
+    use engine::{EditorCommand, Game, ProjectSettings};
     use std::time::Duration;
+
+    #[test]
+    fn scene_dirty_state_tracks_edits_saves_reverts_and_deleted_files() {
+        let path = std::env::temp_dir().join(format!("fractal-dirty-{}.fscn", uuid::Uuid::new_v4()));
+        let mut scene = Scene::new();
+        let object = scene.create_object("Original");
+        let mut editor = EngineEditor::default();
+        assert!(editor.scene_has_unsaved_changes(&scene));
+        scene.save_excluding_roots(&path, &[]).unwrap();
+        editor.saved_scene_path = Some(path.clone());
+        editor.editor_scene_saved(&scene, &path);
+        assert!(!editor.scene_has_unsaved_changes(&scene));
+        object.set_name("Changed");
+        assert!(editor.scene_has_unsaved_changes(&scene));
+        object.set_name("Original");
+        assert!(!editor.scene_has_unsaved_changes(&scene));
+        std::fs::remove_file(&path).unwrap();
+        assert!(editor.scene_has_unsaved_changes(&scene));
+    }
+
+    #[test]
+    fn play_mode_changes_do_not_mark_a_clean_scene_dirty() {
+        let path = std::env::temp_dir().join(format!("fractal-play-dirty-{}.fscn", uuid::Uuid::new_v4()));
+        let mut scene = Scene::new();
+        let object = scene.create_object("Original");
+        scene.save_excluding_roots(&path, &[]).unwrap();
+        let mut editor = EngineEditor::default();
+        editor.saved_scene_path = Some(path.clone());
+        editor.editor_scene_saved(&scene, &path);
+        editor.start_simulation(&scene);
+        object.set_name("Runtime change");
+        assert!(!editor.scene_has_unsaved_changes(&scene));
+        object.set_name("Original");
+        editor.editor_command_result("Scene restored", Ok(()));
+        editor.scene_changed(&scene);
+        assert!(!editor.scene_has_unsaved_changes(&scene));
+        object.set_name("Edited before play");
+        editor.start_simulation(&scene);
+        object.set_name("Runtime change");
+        assert!(editor.scene_has_unsaved_changes(&scene));
+        object.set_name("Edited before play");
+        editor.editor_command_result("Scene restored", Ok(()));
+        editor.scene_changed(&scene);
+        assert!(editor.scene_has_unsaved_changes(&scene));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn scene_tree_title_marks_unsaved_changes() {
+        let path = std::env::temp_dir().join(format!("fractal-title-{}.fscn", uuid::Uuid::new_v4()));
+        let mut scene = Scene::new();
+        let object = scene.create_object("Object");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        scene.save_excluding_roots(&path, &editor.editor_roots).unwrap();
+        editor.saved_scene_path = Some(path.clone());
+        editor.editor_scene_saved(&scene, &path);
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let context = egui::Context::default();
+        let frame = |editor: &mut EngineEditor| {
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| editor.egui_ui(ui, &scene));
+            let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            output.textures_delta.clear();
+            labels
+        };
+        assert!(frame(&mut editor).contains(&name));
+        object.set_name("Changed");
+        assert!(frame(&mut editor).contains(&format!("{name} *")));
+        object.set_name("Object");
+        assert!(frame(&mut editor).contains(&name));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn clean_scene_closes_without_confirmation_but_dirty_settings_do_not() {
+        let path = std::env::temp_dir().join(format!("fractal-clean-{}.fscn", uuid::Uuid::new_v4()));
+        let scene = Scene::new();
+        scene.save_excluding_roots(&path, &[]).unwrap();
+        let mut editor = EngineEditor::default();
+        editor.saved_scene_path = Some(path.clone());
+        editor.editor_scene_saved(&scene, &path);
+        assert!(!editor.request_close());
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            editor.draw_leave_dialog(ui, &scene);
+            editor.finish_leave(&scene);
+        });
+        output.textures_delta.clear();
+        assert!(editor.should_quit());
+
+        let mut editor = EngineEditor::default();
+        editor.saved_scene_path = Some(path.clone());
+        editor.editor_scene_saved(&scene, &path);
+        let settings = ProjectSettings::for_game::<EngineEditor>();
+        editor.project_settings_changed(&settings);
+        editor.draft_game_settings.as_mut().unwrap().fixed_update_hz += 1;
+        editor.request_close();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            editor.draw_leave_dialog(ui, &scene);
+            editor.finish_leave(&scene);
+        });
+        output.textures_delta.clear();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            editor.draw_leave_dialog(ui, &scene);
+            editor.finish_leave(&scene);
+        });
+        let prompted = output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "Save changes before continuing?"));
+        output.textures_delta.clear();
+        std::fs::remove_file(path).unwrap();
+        assert!(!editor.should_quit());
+        assert!(prompted);
+    }
+
+    #[test]
+    fn asset_delete_shortcuts_do_not_delete_selected_scene_object() {
+        for permanent in [false, true] {
+            let mut scene = Scene::new();
+            let object = scene.create_object("Scene object");
+            let mut editor = EngineEditor::default();
+            editor.create_editor_ui(&mut scene);
+            *editor.selected_object.borrow_mut() = Some(object);
+            let context = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+            let mut frame = |events| context.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| editor.egui_ui(ui, &scene),
+            );
+            let mut output = frame(vec![]);
+            let position = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "engine.fscn" => Some(text.pos + egui::vec2(4.0, 6.0)),
+                _ => None,
+            }).expect("asset is visible");
+            output.textures_delta.clear();
+            for pressed in [true, false] {
+                let mut output = frame(vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ]);
+                output.textures_delta.clear();
+            }
+            let modifiers = if permanent { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            let mut output = frame(vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key {
+                key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers,
+            }]);
+            output.textures_delta.clear();
+            let mut output = frame(vec![]);
+            output.textures_delta.clear();
+            let mut output = frame(vec![]);
+            let title = if permanent { "Permanently Delete Assets" } else { "Move Assets to Trash" };
+            let shown = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == title));
+            output.textures_delta.clear();
+            assert!(shown, "{title} was not shown");
+            assert!(!editor.take_editor_commands().iter().any(|command| matches!(command, EditorCommand::DestroyObject(_))));
+        }
+    }
+
+    #[test]
+    fn save_shortcut_saves_current_scene_without_game_settings() {
+        let mut scene = Scene::new();
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        editor.saved_scene_path = Some("res/current.fscn".into());
+        editor.game_settings = Some(ProjectSettings::for_game::<EngineEditor>());
+        editor.draft_game_settings = editor.game_settings.clone();
+        editor.draft_game_settings.as_mut().unwrap().fixed_update_hz += 1;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::Key {
+                key: egui::Key::S, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        }, |ui| editor.egui_ui(ui, &scene));
+        output.textures_delta.clear();
+        let commands = editor.take_editor_commands();
+        assert!(matches!(commands.as_slice(), [EditorCommand::SaveSceneExcludingRoots { path, .. }] if path == std::path::Path::new("res/current.fscn")));
+    }
+
+    #[test]
+    fn f2_renames_and_delete_does_not_destroy_while_editing() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Old name");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        *editor.selected_object.borrow_mut() = Some(object);
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| editor.egui_ui(ui, &scene));
+            output.textures_delta.clear();
+        };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(vec![]);
+        frame(vec![key(egui::Key::F2)]);
+        frame(vec![key(egui::Key::Delete), egui::Event::Text("New name".into())]);
+        frame(vec![key(egui::Key::Enter)]);
+        let commands = editor.take_editor_commands();
+        assert!(matches!(commands.as_slice(), [EditorCommand::RenameObject { name, .. }] if name == "New name"));
+    }
+
+    #[test]
+    fn delete_shortcut_targets_the_selected_scene_object() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Target");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        *editor.selected_object.borrow_mut() = Some(object.clone_handle());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ui| editor.egui_ui(ui, &scene));
+        output.textures_delta.clear();
+        assert!(matches!(editor.take_editor_commands().as_slice(),
+            [EditorCommand::DestroyObject(target)] if target.is_same_object(&object)));
+    }
+
+    #[test]
+    fn save_shortcut_commits_an_active_rename_before_saving() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Old");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        editor.saved_scene_path = Some("res/current.fscn".into());
+        *editor.selected_object.borrow_mut() = Some(object);
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| editor.egui_ui(ui, &scene));
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::Key { key: egui::Key::F2, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        frame(vec![egui::Event::Text("New".into())]);
+        frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::Key {
+            key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL,
+        }]);
+        assert!(matches!(editor.take_editor_commands().as_slice(),
+            [EditorCommand::RenameObject { name, .. }, EditorCommand::SaveSceneExcludingRoots { .. }] if name == "New"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn panel_sizes_survive_reopening_the_project() {
+        let project = std::env::temp_dir().join(format!(
+            "fractal-layout-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&project).unwrap();
+        let mut editor = EngineEditor {
+            project_root: project.clone(),
+            ..Default::default()
+        };
+        let context = egui::Context::default();
+        editor.initialize_panel_layout(&context);
+        let expected = super::EditorPanelLayout {
+            toolbar: Some(40.0),
+            inspector: Some(321.0),
+            hierarchy: Some(270.0),
+            assets: Some(190.0),
+            console: Some(145.0),
+        };
+        super::set_editor_panel_layout(&context, expected.clone());
+        let mut output = context.run_ui(egui::RawInput::default(), |_| {
+            editor.save_panel_layout(&context)
+        });
+        output.textures_delta.clear();
+        let mut reopened = EngineEditor {
+            project_root: project.clone(),
+            ..Default::default()
+        };
+        let fresh_context = egui::Context::default();
+        reopened.initialize_panel_layout(&fresh_context);
+        assert_eq!(super::editor_panel_layout(&fresh_context), Some(expected));
+        std::fs::remove_file(project.join(".fractal/editor-layout.ron")).unwrap();
+        std::fs::remove_dir(project.join(".fractal")).unwrap();
+        std::fs::remove_dir(project).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn editor_options_survive_reopening_and_restore_render_modes() {
+        let project = std::env::temp_dir().join(format!("fractal-options-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&project).unwrap();
+        let mut scene = Scene::new();
+        let mut editor = EngineEditor { project_root: project.clone(), ..Default::default() };
+        editor.create_editor_ui(&mut scene);
+        editor.initialize_editor_options();
+        let gizmo = ron::from_str("(tool: Scale, space: World, snap: true, move_snap: 2.0, rotate_snap: 30.0, scale_snap: 0.25)").unwrap();
+        editor.transform_gizmos.apply_settings(&gizmo);
+        editor.editor_camera_speed = 23.0;
+        editor.render_options = super::EditorRenderOptions { wireframe: true, colliders: true, overlay: false, gizmos: false };
+        editor.export_target = super::project_export::ExportTarget::Windows;
+        editor.file_explorer_widget.as_ref().unwrap().get_component_mut::<EguiWidget>().unwrap().set_asset_filter(super::AssetFilter::Scripts);
+        editor.console_widget.as_ref().unwrap().get_component_mut::<EguiWidget>().unwrap().set_console_collapsed(true);
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |_| editor.save_editor_options(&context));
+        output.textures_delta.clear();
+
+        let mut reopened_scene = Scene::new();
+        let mut reopened = EngineEditor { project_root: project.clone(), ..Default::default() };
+        reopened.create_editor_ui(&mut reopened_scene);
+        reopened.initialize_editor_options();
+        assert_eq!(reopened.transform_gizmos.settings(), gizmo);
+        assert_eq!(reopened.editor_camera_speed, 23.0);
+        assert_eq!(reopened.export_target, super::project_export::ExportTarget::Windows);
+        assert_eq!(reopened.file_explorer_widget.as_ref().unwrap().get_component::<EguiWidget>().unwrap().asset_filter(), super::AssetFilter::Scripts);
+        assert!(reopened.console_widget.as_ref().unwrap().get_component::<EguiWidget>().unwrap().console_collapsed());
+        reopened.update(&reopened_scene, &engine::core::input::Input::default(), std::time::Duration::ZERO, &engine::FrameDiagnostics {
+            wireframe_overlay_enabled: true, gizmos_enabled: true, ..Default::default()
+        });
+        assert!(matches!(reopened.take_editor_commands().as_slice(), [
+            EditorCommand::ToggleRenderMode(super::RenderMode::WireframeOverlay),
+            EditorCommand::ToggleRenderMode(super::RenderMode::Gizmos),
+            EditorCommand::ToggleRenderMode(super::RenderMode::Wireframe),
+            EditorCommand::ToggleRenderMode(super::RenderMode::ColliderView),
+        ]));
+        std::fs::remove_file(project.join(".fractal/editor-options.ron")).unwrap();
+        std::fs::remove_dir(project.join(".fractal")).unwrap();
+        std::fs::remove_dir(project).unwrap();
+    }
+
+    #[test]
+    fn failed_main_scene_load_is_built_and_retried_without_scene_history() {
+        let mut editor = EngineEditor::default();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        editor.build_receiver = Some(receiver);
+        editor.startup_scene_load_failed(anyhow::anyhow!("script is not loaded")).unwrap();
+        let mut settings = ProjectSettings::for_game::<EngineEditor>();
+        settings.startup_scene = super::StartupScene::File("res/main.fscn".into());
+        editor.project_settings_changed(&settings);
+        let pending = editor.pending_scene_open.take().expect("main scene queued after build");
+        editor.finish_loaded_build(&Scene::new(), Some(pending), false, 1);
+        assert!(editor.scene_history.is_empty());
+        assert!(matches!(editor.take_editor_commands().as_slice(), [EditorCommand::LoadScene { path, .. }] if path == std::path::Path::new("res/main.fscn")));
+        assert!(editor.scene_change_in_flight.unwrap().previous.is_none());
+    }
+
+    #[test]
+    fn successfully_loaded_main_scene_does_not_trigger_a_build() {
+        let mut editor = EngineEditor::default();
+        let mut settings = ProjectSettings::for_game::<EngineEditor>();
+        settings.startup_scene = super::StartupScene::File("res/main.fscn".into());
+        editor.project_settings_changed(&settings);
+        assert!(editor.pending_scene_open.is_none());
+        assert!(editor.build_receiver.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn file_menu_includes_project_lifecycle_actions() {
+        let mut editor = EngineEditor::default();
+        let mut scene = Scene::new();
+        editor.create_editor_ui(&mut scene);
+        let menu = scene
+            .descendants()
+            .find(|object| object.name() == "File Menu")
+            .unwrap();
+        let actions = menu
+            .children()
+            .map(|object| object.name())
+            .collect::<Vec<_>>();
+        assert!(actions.contains(&"Close Project".to_owned()));
+        assert!(actions.contains(&"Quit".to_owned()));
+        assert!(!editor.should_quit());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn quit_requires_confirmation_and_waits_for_builds() {
+        let mut editor = EngineEditor::default();
+        let scene = Scene::new();
+        editor
+            .requested_project_action
+            .set(Some(super::ProjectAction::Quit));
+        let context = egui::Context::default();
+        let frame = |editor: &mut EngineEditor, events| {
+            context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    editor.draw_leave_dialog(ui, &scene);
+                    editor.finish_leave(&scene);
+                },
+            )
+        };
+        let mut output = frame(&mut editor, Vec::new());
+        output.textures_delta.clear();
+        let mut output = frame(&mut editor, Vec::new());
+        let position = dialog_text_position(&output, "Discard and continue");
+        output.textures_delta.clear();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        editor.build_receiver = Some(receiver);
+        for pressed in [true, false] {
+            let mut output = frame(
+                &mut editor,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            output.textures_delta.clear();
+        }
+        assert!(!editor.should_quit());
+        editor.build_receiver = None;
+        let mut output = frame(&mut editor, Vec::new());
+        output.textures_delta.clear();
+        let mut output = frame(&mut editor, Vec::new());
+        let position = dialog_text_position(&output, "Discard and continue");
+        output.textures_delta.clear();
+        for pressed in [true, false] {
+            let mut output = frame(
+                &mut editor,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            output.textures_delta.clear();
+        }
+        assert!(editor.should_quit());
+    }
+
+    #[test]
+    fn window_close_and_save_wait_for_success_before_quitting() {
+        let mut editor = EngineEditor::default();
+        let scene = Scene::new();
+        let settings = ProjectSettings::for_game::<EngineEditor>();
+        editor.project_settings_changed(&settings);
+        editor.draft_game_settings.as_mut().unwrap().fixed_update_hz += 1;
+        assert!(!editor.request_close());
+        assert!(!editor.should_quit());
+        editor.queue_leave_scene_save("res/scene.fscn".into());
+        assert!(matches!(
+            &editor.take_editor_commands()[..],
+            [EditorCommand::SaveSceneExcludingRoots { .. }]
+        ));
+        editor.editor_command_result("Saved scene 'res/scene.fscn'", Err("disk full".into()));
+        editor.finish_leave(&scene);
+        assert!(!editor.should_quit());
+        assert!(editor.leave_action.is_some());
+        editor.queue_leave_scene_save("res/scene.fscn".into());
+        editor.take_editor_commands();
+        editor.editor_command_result("Saved scene 'res/scene.fscn'", Ok(()));
+        assert!(matches!(
+            &editor.take_editor_commands()[..],
+            [EditorCommand::SetProjectSettings(_)]
+        ));
+        editor.editor_command_result("Game settings updated", Err("invalid settings".into()));
+        editor.finish_leave(&scene);
+        assert!(!editor.should_quit());
+        assert!(editor.leave_action.is_some());
+        editor.queue_leave_scene_save("res/scene.fscn".into());
+        editor.take_editor_commands();
+        editor.editor_command_result("Saved scene 'res/scene.fscn'", Ok(()));
+        editor.take_editor_commands();
+        editor.editor_command_result("Game settings updated", Ok(()));
+        editor.finish_leave(&scene);
+        assert!(editor.should_quit());
+    }
+
+    #[test]
+    fn closing_window_pauses_running_game_before_confirmation() {
+        let mut editor = EngineEditor::default();
+        editor.simulation_state.set(super::SimulationState::Running);
+        assert!(!editor.request_close());
+        assert_eq!(editor.simulation_state.get(), super::SimulationState::Paused);
+        assert!(matches!(
+            editor.leave_action,
+            Some(super::LeaveAction::Project(super::ProjectAction::Quit))
+        ));
+        assert!(!editor.should_quit());
+    }
+
+    #[test]
+    fn saving_untitled_scene_before_quit_opens_save_dialog() {
+        let mut editor = EngineEditor::default();
+        let scene = Scene::new();
+        assert!(!editor.request_close());
+        let context = egui::Context::default();
+        let frame = |editor: &mut EngineEditor, events| {
+            context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO, egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.draw_leave_dialog(ui, &scene),
+            )
+        };
+        let mut output = frame(&mut editor, Vec::new());
+        output.textures_delta.clear();
+        let mut output = frame(&mut editor, Vec::new());
+        let save = dialog_text_position(&output, "Save and continue");
+        output.textures_delta.clear();
+        for pressed in [true, false] {
+            let mut output = frame(&mut editor, vec![
+                egui::Event::PointerMoved(save),
+                egui::Event::PointerButton {
+                    pos: save, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            output.textures_delta.clear();
+        }
+        assert!(matches!(editor.leave_save_state, Some(super::LeaveSaveState::ChoosingPath)));
+        assert!(matches!(editor.scene_file_action.get(), Some(super::SceneFileAction::Save)));
+        assert!(!editor.should_quit());
+    }
+
+    fn dialog_frame(
+        context: &egui::Context,
+        editor: &mut EngineEditor,
+        events: Vec<egui::Event>,
+        settings: bool,
+    ) -> egui::FullOutput {
+        context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1200.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                if settings {
+                    editor.draw_game_settings(ui);
+                } else {
+                    editor.draw_scene_file_dialog(ui);
+                }
+            },
+        )
+    }
+
+    fn dialog_click(
+        context: &egui::Context,
+        editor: &mut EngineEditor,
+        position: egui::Pos2,
+        settings: bool,
+    ) {
+        for pressed in [true, false] {
+            let mut output = dialog_frame(
+                context,
+                editor,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                settings,
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    fn dialog_text_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + egui::vec2(4.0, 6.0))
+                }
+                _ => None,
+            })
+            .last()
+            .expect("dialog control is visible")
+    }
+
+    #[test]
+    fn scene_save_dialog_requires_overwrite_confirmation() {
+        let path = std::env::temp_dir().join(format!(
+            "fractal-scene-dialog-{}-{}.fscn",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut editor = EngineEditor {
+            scene_file_path: path.to_string_lossy().into_owned(),
+            ..EngineEditor::default()
+        };
+        editor.scene_file_action.set(Some(SceneFileAction::Save));
+        let context = egui::Context::default();
+        let mut output = dialog_frame(&context, &mut editor, Vec::new(), false);
+        output.textures_delta.clear();
+        let mut output = dialog_frame(&context, &mut editor, Vec::new(), false);
+        let save = dialog_text_position(&output, "Save Scene");
+        let confirm = dialog_text_position(&output, "Overwrite existing file");
+        output.textures_delta.clear();
+        dialog_click(&context, &mut editor, save, false);
+        assert!(editor.pending_commands.borrow().is_empty());
+        dialog_click(&context, &mut editor, confirm, false);
+        assert!(editor.confirm_scene_overwrite);
+        dialog_click(&context, &mut editor, save, false);
+        let commands = editor.take_editor_commands();
+        assert!(matches!(
+            &commands[..],
+            [EditorCommand::SaveSceneExcludingRoots { path: selected, .. }] if selected == &path
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn object_scene_dialog_validates_extension_and_confirms_overwrite() {
+        let path = std::env::temp_dir().join(format!("fractal-dialog-{}.fscn", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "original").unwrap();
+        let mut scene = Scene::new();
+        let object = scene.create_object("Object");
+        let mut editor = EngineEditor {
+            scene_file_path: path.with_extension("txt").to_string_lossy().into_owned(),
+            scene_save_object: Some(object),
+            ..EngineEditor::default()
+        };
+        editor.scene_file_action.set(Some(SceneFileAction::SaveObject));
+        let context = egui::Context::default();
+        let mut output = dialog_frame(&context, &mut editor, Vec::new(), false);
+        output.textures_delta.clear();
+        let mut output = dialog_frame(&context, &mut editor, Vec::new(), false);
+        let save = dialog_text_position(&output, "Save Object as Scene");
+        output.textures_delta.clear();
+        dialog_click(&context, &mut editor, save, false);
+        assert!(editor.pending_commands.borrow().is_empty());
+
+        editor.scene_file_path = path.to_string_lossy().into_owned();
+        let mut output = dialog_frame(&context, &mut editor, Vec::new(), false);
+        let save = dialog_text_position(&output, "Save Object as Scene");
+        let confirm = dialog_text_position(&output, "Overwrite existing file");
+        output.textures_delta.clear();
+        dialog_click(&context, &mut editor, save, false);
+        assert!(editor.pending_commands.borrow().is_empty());
+        dialog_click(&context, &mut editor, confirm, false);
+        dialog_click(&context, &mut editor, save, false);
+        assert!(matches!(
+            &editor.take_editor_commands()[..],
+            [EditorCommand::SaveObjectScene { path: selected, .. }] if selected == &path
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn game_settings_dialog_submits_the_edited_settings() {
+        let mut editor = EngineEditor::default();
+        let settings = ProjectSettings::for_game::<EngineEditor>();
+        editor.project_settings_changed(&settings);
+        editor.game_settings_open.set(true);
+        let draft = editor.draft_game_settings.as_mut().unwrap();
+        draft.fixed_update_hz = 144;
+        draft.gravity_3d = [1.0, -4.0, 2.0];
+        let expected = draft.clone();
+
+        let context = egui::Context::default();
+        let mut output = dialog_frame(&context, &mut editor, Vec::new(), true);
+        output.textures_delta.clear();
+        let mut output = dialog_frame(&context, &mut editor, Vec::new(), true);
+        for label in [
+            "Startup",
+            "Rendering",
+            "World and physics",
+            "2D gravity",
+            "3D gravity",
+        ] {
+            let _ = dialog_text_position(&output, label);
+        }
+        let apply = dialog_text_position(&output, "Apply and Save");
+        output.textures_delta.clear();
+        dialog_click(&context, &mut editor, apply, true);
+        let commands = editor.take_editor_commands();
+        assert!(matches!(
+            &commands[..],
+            [EditorCommand::SetProjectSettings(submitted)] if submitted == &expected
+        ));
+        assert_eq!(editor.game_settings.as_ref(), Some(&settings));
+    }
+
+    #[test]
+    fn playing_with_taa_rejects_multiple_independent_viewports() {
+        let mut scene = Scene::new();
+        let editor_viewport = scene.create_object("Editor viewport");
+        editor_viewport.add_component(Viewport::new());
+        let first = scene.create_object("First viewport");
+        first.add_component(Viewport::for_target(&first));
+        first.add_component(EguiWidget::viewport());
+        let second = scene.create_object("Second viewport");
+        second.add_component(Viewport::for_target(&second));
+        second.add_component(EguiWidget::viewport());
+        let mut editor = EngineEditor {
+            editor_viewport: Some(editor_viewport),
+            ..EngineEditor::default()
+        };
+        let mut settings = ProjectSettings::for_game::<EngineEditor>();
+        settings.anti_aliasing = super::AntiAliasing::Taa;
+        editor.project_settings_changed(&settings);
+        editor
+            .requested_playback_action
+            .set(Some(super::PlaybackAction::Play));
+        editor.process_playback_action(&scene);
+        assert_eq!(
+            editor.simulation_state.get(),
+            super::SimulationState::Stopped
+        );
+        assert!(editor.status.borrow().contains("one active game viewport"));
+
+        first.add_component(ViewportScene);
+        editor.start_simulation(&scene);
+        assert_eq!(
+            editor.simulation_state.get(),
+            super::SimulationState::Running
+        );
+    }
+
+    #[test]
+    fn main_scene_request_preserves_settings_and_unsaved_drafts() {
+        let mut editor = EngineEditor::default();
+        let settings = ProjectSettings::for_game::<EngineEditor>();
+        editor.project_settings_changed(&settings);
+        editor.set_main_scene("res/levels/main.fscn".to_owned());
+        let mut expected = settings.clone();
+        expected.startup_scene = super::StartupScene::File("res/levels/main.fscn".to_owned());
+        assert!(matches!(
+            editor.take_editor_commands().as_slice(),
+            [EditorCommand::SetProjectSettings(submitted)] if submitted == &expected
+        ));
+
+        editor.draft_game_settings.as_mut().unwrap().fixed_update_hz += 1;
+        editor.set_main_scene("res/other.fscn".to_owned());
+        assert!(editor.take_editor_commands().is_empty());
+        assert!(editor.status.borrow().contains("unsaved Game Settings"));
+    }
+
+    #[test]
+    fn failed_build_does_not_start_play() {
+        let mut editor = EngineEditor::default();
+        let scene = Scene::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        editor.build_receiver = Some(receiver);
+        editor.play_after_build = true;
+        sender.send(Err("build error".to_owned())).unwrap();
+        editor.poll_build(&scene);
+        assert_eq!(
+            editor.simulation_state.get(),
+            super::SimulationState::Stopped
+        );
+        assert!(!editor.play_after_build);
+        assert!(editor.status.borrow().contains("build error"));
+    }
+
+    #[test]
+    fn opening_scene_waits_for_build_and_cancels_on_failure() {
+        let mut editor = EngineEditor::default();
+        let scene = Scene::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        editor.build_receiver = Some(receiver);
+        editor.request_scene_open(super::SceneOpenTarget::File {
+            path: "res/level.fscn".into(),
+            back: false,
+        });
+        assert!(editor.pending_scene_open.is_some());
+        assert!(editor.take_editor_commands().is_empty());
+        sender.send(Err("compile failed".to_owned())).unwrap();
+        editor.poll_build(&scene);
+        assert!(editor.pending_scene_open.is_none());
+        assert!(editor.take_editor_commands().is_empty());
+        assert!(editor.status.borrow().contains("compile failed"));
+    }
+
+    #[test]
+    fn opening_scene_queues_load_after_scripts_are_built() {
+        let mut editor = EngineEditor::default();
+        let scene = Scene::new();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        editor.build_receiver = Some(receiver);
+        editor.begin_leave(super::LeaveAction::Open(super::SceneOpenTarget::File {
+            path: "res/level.fscn".into(),
+            back: false,
+        }));
+        editor.leave_ready = true;
+        editor.finish_leave(&scene);
+        assert!(editor.take_editor_commands().is_empty());
+        let target = editor.pending_scene_open.take().unwrap();
+        editor.build_receiver = None;
+        editor.finish_loaded_build(&scene, Some(target), false, 1);
+        assert!(matches!(
+            &editor.take_editor_commands()[..],
+            [EditorCommand::LoadScene { path, .. }] if path == std::path::Path::new("res/level.fscn")
+        ));
+    }
+
+    #[test]
+    fn scene_navigation_preserves_previous_snapshot_only_after_success() {
+        let mut editor = EngineEditor::default();
+        let mut scene = Scene::new();
+        scene.create_object("Unsaved object");
+        let previous = super::SceneHistoryEntry {
+            serialized: ron::ser::to_string(&scene).unwrap(),
+            source_path: None,
+            source_is_local: false,
+        };
+        editor.pending_previous_scene = Some(previous.clone());
+        editor.queue_scene_open(super::SceneOpenTarget::File {
+            path: "res/level.fscn".into(),
+            back: false,
+        });
+        assert!(matches!(
+            &editor.take_editor_commands()[..],
+            [EditorCommand::LoadScene { path, .. }] if path == std::path::Path::new("res/level.fscn")
+        ));
+        editor.editor_command_result("Loaded scene 'res/level.fscn'", Err("bad scene".into()));
+        assert!(editor.scene_history.is_empty());
+
+        editor.pending_previous_scene = Some(previous);
+        editor.queue_scene_open(super::SceneOpenTarget::File {
+            path: "res/level.fscn".into(),
+            back: false,
+        });
+        editor.take_editor_commands();
+        editor.editor_command_result("Loaded scene 'res/level.fscn'", Ok(()));
+        assert_eq!(editor.scene_history.len(), 1);
+        let target = editor.scene_back_target(&scene).unwrap();
+        editor.queue_scene_open(target);
+        let commands = editor.take_editor_commands();
+        assert!(matches!(
+            &commands[..],
+            [EditorCommand::RestoreSceneAtSource { serialized, source_path: None, .. }]
+                if serialized.contains("Unsaved object")
+        ));
+        editor.editor_command_result("Previous scene restored", Err("bad snapshot".into()));
+        assert_eq!(editor.scene_history.len(), 1);
+        editor.queue_scene_open(editor.scene_back_target(&scene).unwrap());
+        editor.take_editor_commands();
+        editor.editor_command_result("Previous scene restored", Ok(()));
+        assert!(editor.scene_history.is_empty());
+    }
+
+    #[test]
+    fn discarding_before_open_keeps_only_the_saved_previous_scene() {
+        let path = std::env::temp_dir().join(format!("fractal-previous-{}.fscn", uuid::Uuid::new_v4()));
+        let mut saved = Scene::new();
+        saved.create_object("Saved object");
+        std::fs::write(&path, ron::ser::to_string(&saved).unwrap()).unwrap();
+        let mut current = Scene::new();
+        current.create_object("Unsaved object");
+        let mut editor = EngineEditor::default();
+        editor.saved_scene_path = Some(path.clone());
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        editor.build_receiver = Some(receiver);
+        editor.begin_leave(super::LeaveAction::Open(super::SceneOpenTarget::File {
+            path: "res/next.fscn".into(),
+            back: false,
+        }));
+        editor.leave_ready = true;
+        editor.finish_leave(&current);
+        let previous = editor.pending_previous_scene.as_ref().unwrap();
+        assert!(previous.serialized.contains("Saved object"));
+        assert!(!previous.serialized.contains("Unsaved object"));
+        assert_eq!(previous.source_path.as_deref(), Some(path.as_path()));
+        assert!(editor.pending_scene_open.is_some());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn build_button_is_on_the_right_of_the_top_toolbar() {
+        let mut scene = Scene::new();
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        let context = egui::Context::default();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| editor.egui_ui(ui, &scene),
+        );
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == "Build" && clipped.clip_rect.contains(text.pos) =>
+                {
+                    Some(text.pos)
+                }
+                _ => None,
+            });
+        output.textures_delta.clear();
+        let position = position.expect("Build is visible");
+        let viewport = editor.viewport_rect.expect("viewport is visible");
+        assert!(position.y < viewport.min.y);
+        assert!(position.x > viewport.center().x);
+    }
+
+    #[test]
+    fn stopping_cancels_pending_play_without_starting_another_build() {
+        let mut editor = EngineEditor::default();
+        let scene = Scene::new();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        editor.build_receiver = Some(receiver);
+        editor.start_build(true);
+        assert!(editor.play_after_build);
+        editor
+            .requested_playback_action
+            .set(Some(super::PlaybackAction::Stop));
+        editor.process_playback_action(&scene);
+        assert!(!editor.play_after_build);
+        assert!(editor.build_receiver.is_some());
+        assert_eq!(
+            editor.simulation_state.get(),
+            super::SimulationState::Stopped
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn component_picker_displays_and_adds_loaded_script() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "-p", "fractal-script-fixture", "--lib"])
+            .args(super::script_runtime::compile_profile_args())
+            .current_dir(root)
+            .status()
+            .expect("build script fixture");
+        assert!(status.success());
+
+        let fixture = super::script_runtime::built_library_path(root).with_file_name(format!(
+            "{}fractal_script_fixture.{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_EXTENSION
+        ));
+        super::script_runtime::load_library(root, &fixture).expect("load script fixture");
+
+        let mut scene = Scene::new();
+        let selected = scene.create_object("Selected Object");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        *editor.selected_object.borrow_mut() = Some(selected);
+        let context = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+
+        let frame = |editor: &mut EngineEditor, events: Vec<egui::Event>| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| super::Game::egui_ui(editor, ui, &scene),
+            );
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        let position = text.pos + egui::vec2(4.0, 6.0);
+                        clipped
+                            .clip_rect
+                            .contains(position)
+                            .then(|| (text.galley.text().to_owned(), position))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            output.textures_delta.clear();
+            labels
+        };
+        let click = |editor: &mut EngineEditor, position| {
+            for pressed in [true, false] {
+                frame(
+                    editor,
+                    vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        let labels = frame(&mut editor, Vec::new());
+        let add_button = labels
+            .iter()
+            .filter(|(text, _)| text == "+")
+            .min_by(|(_, left), (_, right)| left.x.total_cmp(&right.x))
+            .expect("inspector add button is visible")
+            .1;
+        click(&mut editor, add_button);
+        let labels = frame(&mut editor, Vec::new());
+        let search = labels
+            .iter()
+            .find(|(text, _)| text == "Search components")
+            .expect("component search is visible")
+            .1;
+        click(&mut editor, search);
+        let labels = frame(
+            &mut editor,
+            vec![egui::Event::Text("Test Movement".to_owned())],
+        );
+        let script = labels
+            .iter()
+            .find(|(text, _)| text == "Test Movement")
+            .expect("loaded script is visible in the add component list")
+            .1;
+        click(&mut editor, script);
+        assert!(
+            super::Game::take_editor_commands(&mut editor)
+                .iter()
+                .any(|command| matches!(command, super::EditorCommand::AddComponent { name, .. } if name == "Test Movement"))
+        );
+    }
 
     #[test]
     fn component_catalog_names_are_unique_and_all_factories_construct() {
@@ -1292,6 +3984,30 @@ mod tests {
     }
 
     #[test]
+    fn f5_toggles_playback_and_f8_stops() {
+        let mut editor = super::EngineEditor::default();
+        editor.simulation_state.set(super::SimulationState::Running);
+        editor.update_playback_shortcut(true, false);
+        assert!(matches!(
+            editor.requested_playback_action.take(),
+            Some(super::PlaybackAction::Pause)
+        ));
+        editor.update_playback_shortcut(false, false);
+        assert!(editor.requested_playback_action.take().is_none());
+        editor.update_playback_shortcut(false, true);
+        assert!(matches!(
+            editor.requested_playback_action.take(),
+            Some(super::PlaybackAction::Stop)
+        ));
+        editor.simulation_state.set(super::SimulationState::Paused);
+        editor.update_playback_shortcut(true, false);
+        assert!(matches!(
+            editor.requested_playback_action.take(),
+            Some(super::PlaybackAction::Play)
+        ));
+    }
+
+    #[test]
     fn editor_camera_moves_from_navigation_input() {
         let mut scene = Scene::new();
         let camera = scene.create_object("Editor Camera");
@@ -1312,6 +4028,143 @@ mod tests {
             camera.get_component::<Transform3D>().unwrap().position(),
             cgmath::Vector3::new(0.0, 0.0, 0.0)
         );
+    }
+
+    #[test]
+    fn viewport_scroll_changes_camera_speed_without_mouse_look() {
+        let mut scene = Scene::new();
+        let camera = scene.create_object("Editor Camera");
+        camera.add_component(Transform3D::new());
+        let mut editor = EngineEditor::default();
+        editor.editor_camera = Some(camera);
+        editor.editor_camera_speed = 6.0;
+        editor.create_editor_ui(&mut scene);
+        let context = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let frame = |editor: &mut EngineEditor, events: Vec<egui::Event>| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.egui_ui(ui, &scene),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let _ = frame(&mut editor, Vec::new());
+        let output = frame(&mut editor, Vec::new());
+        let viewport = editor.viewport_rect.unwrap();
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Camera speed: 6.00" => {
+                    Some((text, shape.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("camera speed is visible");
+        assert!(viewport.contains(text.0.pos));
+        assert_eq!(text.1, viewport);
+
+        let wheel = || egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(
+            &mut editor,
+            vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0)), wheel()],
+        );
+        assert_eq!(editor.editor_camera_speed, 6.0);
+        let _ = frame(
+            &mut editor,
+            vec![egui::Event::PointerMoved(viewport.center())],
+        );
+        assert_eq!(editor.editor_camera_speed, 6.0);
+        let _ = frame(&mut editor, vec![wheel()]);
+        assert!(editor.editor_camera_speed > 6.0);
+        assert!(!editor.editor_camera_looking);
+
+        editor.adjust_editor_camera_speed(f32::INFINITY);
+        let speed = editor.editor_camera_speed;
+        editor.simulation_state.set(super::SimulationState::Running);
+        let _ = frame(&mut editor, vec![wheel()]);
+        assert_eq!(editor.editor_camera_speed, speed);
+        editor.simulation_state.set(super::SimulationState::Stopped);
+        editor.adjust_editor_camera_speed(-10_000.0);
+        assert_eq!(editor.editor_camera_speed, 0.5);
+        editor.adjust_editor_camera_speed(10_000.0);
+        editor.adjust_editor_camera_speed(10_000.0);
+        assert_eq!(editor.editor_camera_speed, 1000.0);
+    }
+
+    #[test]
+    fn scene_scroll_area_consumes_wheel_before_editor_camera() {
+        let mut scene = Scene::new();
+        let camera = scene.create_object("Editor Camera");
+        camera.add_component(Transform3D::new());
+        let mut scroll = scene.create_object("Scroll area");
+        scroll.add_component(EguiWidget::scroll_area());
+        for index in 0..100 {
+            scroll
+                .create_object("Line")
+                .add_component(EguiWidget::label(format!("Scene line {index}")));
+        }
+        let mut editor = EngineEditor::default();
+        editor.editor_camera = Some(camera);
+        editor.editor_camera_speed = 6.0;
+        editor.create_editor_ui(&mut scene);
+        let context = egui::Context::default();
+        let frame = |editor: &mut EngineEditor, events: Vec<egui::Event>| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.egui_ui(ui, &scene),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let first = frame(&mut editor, Vec::new());
+        let pos = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Scene line 0" => {
+                    Some(text.pos + egui::vec2(5.0, 5.0))
+                }
+                _ => None,
+            })
+            .expect("scene scroll area is visible");
+        assert!(editor.viewport_rect.unwrap().contains(pos));
+        let _ = frame(&mut editor, vec![egui::Event::PointerMoved(pos)]);
+        let _ = frame(
+            &mut editor,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -100.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(editor.editor_camera_speed, 6.0);
+        let after = frame(&mut editor, Vec::new());
+        let line = after.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Scene line 0" => Some(text.pos),
+            _ => None,
+        });
+        assert!(line.is_none_or(|position| position.y < pos.y - 5.0));
     }
 
     #[test]
@@ -1342,7 +4195,8 @@ mod tests {
         editor_viewport.add_component(Viewport::new());
         editor_viewport.add_component(ViewportScene);
         let game_viewport = scene.create_object("Game Viewport");
-        game_viewport.add_component(Viewport::new());
+        game_viewport.add_component(Viewport::for_target(&game_viewport));
+        game_viewport.add_component(EguiWidget::viewport());
 
         let mut editor = EngineEditor {
             editor_viewport: Some(editor_viewport.clone_handle()),
@@ -1357,5 +4211,26 @@ mod tests {
 
         editor.disable_game_viewport_scene_scope();
         assert!(game_viewport.component_status::<ViewportScene>().is_none());
+    }
+
+    #[test]
+    fn multiple_game_viewports_keep_their_own_scopes() {
+        let mut scene = Scene::new();
+        let editor_viewport = scene.create_object("Editor Viewport");
+        editor_viewport.add_component(Viewport::new());
+        let first = scene.create_object("First");
+        first.add_component(Viewport::for_target(&first));
+        first.add_component(EguiWidget::viewport());
+        let second = scene.create_object("Second");
+        second.add_component(Viewport::for_target(&second));
+        second.add_component(EguiWidget::viewport());
+
+        let mut editor = EngineEditor {
+            editor_viewport: Some(editor_viewport),
+            ..EngineEditor::default()
+        };
+        editor.enable_game_viewport_scene_scope(&scene);
+        assert!(first.component_status::<ViewportScene>().is_none());
+        assert!(second.component_status::<ViewportScene>().is_none());
     }
 }

@@ -2,23 +2,26 @@ use egui::{Ui, Window};
 use std::{
     cell::RefCell,
     fs,
+    io::Write,
     path::{Component as PathComponent, Path, PathBuf},
     rc::Rc,
-    sync::mpsc::{self, Receiver, TryRecvError},
 };
 
-use crate::core::components::script_runtime;
-
 #[cfg(not(target_arch = "wasm32"))]
-use std::{process::Command, thread};
+use std::process::Command;
 
 #[derive(Debug, Default)]
 pub(super) struct ScriptTools {
-    create_open: bool,
+    create: Option<Creation>,
+    create_directory: PathBuf,
     new_file_name: String,
     status: String,
-    output: String,
-    compile_receiver: Option<Receiver<(PathBuf, Result<String, String>)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Creation {
+    Script,
+    Folder,
 }
 
 pub(super) type ScriptToolsHandle = Rc<RefCell<ScriptTools>>;
@@ -34,62 +37,66 @@ pub(super) fn open_script(tools: &ScriptToolsHandle, path: &Path) {
     }
 }
 
-pub(super) fn draw(ui: &mut Ui, tools: &ScriptToolsHandle, directory: &Path) {
-    let mut tools = tools.borrow_mut();
-    poll_compile(&mut tools);
+pub(super) fn creation_menu(ui: &mut Ui, tools: &ScriptToolsHandle, directory: &Path) {
+    for (label, kind, default_name) in [
+        ("New Rust Script", Creation::Script, "NewComponent.rs"),
+        ("New Folder", Creation::Folder, "New Folder"),
+    ] {
+        if ui.button(label).clicked() {
+            let mut tools = tools.borrow_mut();
+            tools.new_file_name = default_name.to_owned();
+            tools.create_directory = directory.to_owned();
+            tools.create = Some(kind);
+            ui.close();
+        }
+    }
+}
 
-    ui.horizontal(|ui| {
-        if ui.button("New Rust Script").clicked() {
-            tools.new_file_name = "NewComponent.rs".to_owned();
-            tools.create_open = true;
-        }
-        if ui
-            .add_enabled(
-                tools.compile_receiver.is_none(),
-                egui::Button::new("Compile Scripts"),
-            )
-            .clicked()
-        {
-            start_compile(&mut tools);
-        }
-    });
-    ui.weak("Rust scripts are discovered anywhere under res and loaded as soon as compilation finishes.");
-    ui.weak("Save script files in your external editor before compiling.");
+pub(super) fn draw(ui: &mut Ui, tools: &ScriptToolsHandle) {
+    let mut tools = tools.borrow_mut();
     if !tools.status.is_empty() {
         ui.label(&tools.status);
     }
 
     let mut create_requested = false;
-    if tools.create_open {
-        let mut create_open = tools.create_open;
+    if let Some(kind) = tools.create {
+        let mut create_open = true;
+        let directory = tools.create_directory.clone();
         let new_file_name = &mut tools.new_file_name;
-        Window::new("Create Rust Script")
-            .id(ui.make_persistent_id(("create_rust_script", directory)))
-            .open(&mut create_open)
-            .show(ui.ctx(), |ui| {
-                ui.label("Create in the current res directory:");
-                ui.text_edit_singleline(new_file_name);
-                if ui.button("Create and Open").clicked() {
-                    create_requested = true;
-                }
-            });
-        tools.create_open = create_open;
+        Window::new(match kind {
+            Creation::Script => "Create Rust Script",
+            Creation::Folder => "Create Folder",
+        })
+        .id(ui.make_persistent_id(("create_asset", &directory)))
+        .open(&mut create_open)
+        .show(ui.ctx(), |ui| {
+            ui.label(format!(
+                "Create in '{}':",
+                Path::new("res").join(&directory).display()
+            ));
+            ui.text_edit_singleline(new_file_name);
+            if ui
+                .button(if kind == Creation::Script {
+                    "Create and Open"
+                } else {
+                    "Create"
+                })
+                .clicked()
+            {
+                create_requested = true;
+            }
+        });
+        if !create_open {
+            tools.create = None;
+        }
     }
     if create_requested {
-        create_script(&mut tools, directory);
-    }
-
-    if !tools.output.is_empty() {
-        egui::CollapsingHeader::new("Rust compile output")
-            .id_salt(("rust_script_compile_output", directory))
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(160.0)
-                    .show(ui, |ui| {
-                        ui.monospace(tools.output.as_str());
-                    });
-            });
+        let directory = tools.create_directory.clone();
+        match tools.create {
+            Some(Creation::Script) => create_script(&mut tools, &directory),
+            Some(Creation::Folder) => create_folder(&mut tools, &directory),
+            None => {}
+        }
     }
 }
 
@@ -102,31 +109,58 @@ fn create_script(tools: &mut ScriptTools, directory: &Path) {
         }
     };
     let path = Path::new("res").join(directory).join(file_name);
-    if path.exists() {
-        tools.status = format!("A script already exists at '{}'.", path.display());
-        return;
-    }
-
     let source = script_template(&path);
-    match fs::write(&path, source) {
-        Ok(()) => {
-            tools.status = match open_external_editor(&path) {
-                Ok(editor) => format!("Created '{}' and opened it in {editor}.", path.display()),
-                Err(error) => {
-                    format!(
-                        "Created '{}', but could not open it: {error}",
-                        path.display()
-                    )
-                }
-            };
-        }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => match file.write_all(source.as_bytes()) {
+            Ok(()) => {
+                tools.create = None;
+                tools.status = match open_external_editor(&path) {
+                    Ok(editor) => {
+                        format!("Created '{}' and opened it in {editor}.", path.display())
+                    }
+                    Err(error) => {
+                        format!(
+                            "Created '{}', but could not open it: {error}",
+                            path.display()
+                        )
+                    }
+                };
+            }
+            Err(error) => {
+                tools.status = format!("Could not write Rust script '{}': {error}", path.display());
+            }
+        },
         Err(error) => {
             tools.status = format!("Could not create Rust script '{}': {error}", path.display());
         }
     }
 }
 
-fn normalize_script_file_name(input: &str) -> Result<String, String> {
+fn create_folder(tools: &mut ScriptTools, directory: &Path) {
+    let name = match normalize_asset_name(&tools.new_file_name) {
+        Ok(name) => name,
+        Err(error) => {
+            tools.status = error;
+            return;
+        }
+    };
+    let path = Path::new("res").join(directory).join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => {
+            tools.create = None;
+            tools.status = format!("Created folder '{}'.", path.display());
+        }
+        Err(error) => {
+            tools.status = format!("Could not create folder '{}': {error}", path.display());
+        }
+    }
+}
+
+fn normalize_asset_name(input: &str) -> Result<&str, String> {
     let input = input.trim();
     if input.is_empty() || input.contains(['/', '\\']) {
         return Err("Enter a file name without a directory.".to_owned());
@@ -138,6 +172,12 @@ fn normalize_script_file_name(input: &str) -> Result<String, String> {
         return Err("Enter a simple file name.".to_owned());
     }
 
+    Ok(input)
+}
+
+fn normalize_script_file_name(input: &str) -> Result<String, String> {
+    let input = normalize_asset_name(input)?;
+    let path = Path::new(input);
     if path.extension().is_some() {
         if path
             .extension()
@@ -183,21 +223,25 @@ fn script_template(path: &Path) -> String {
         .collect::<Vec<_>>()
         .join(" / ");
     format!(
-        "use std::any::Any;\n\
-         use serde::{{Deserialize, Serialize}};\n\
-         use crate::core::components::script_runtime::{{ScriptComponent, register_script_component}};\n\
-         \n\
-         #[derive(Default, Deserialize, Serialize)]\n\
-         pub struct {type_name};\n\
-         \n\
-         pub const COMPONENT_NAME: &str = {display_name:?};\n\
-         \n\
-         impl ScriptComponent for {type_name} {{\n\
-             fn as_any(&self) -> &dyn Any {{\n\
-                 self\n\
-             }}\n\
-         }}\n\
-         register_script_component!({type_name});\n"
+        r#"use std::{{any::Any, time::Duration}};
+use serde::{{Deserialize, Serialize}};
+use crate::core::components::script_runtime::{{ScriptComponent, register_script_component}};
+use crate::core::scene::Object;
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct {type_name};
+
+pub const COMPONENT_NAME: &str = {display_name:?};
+
+impl ScriptComponent for {type_name} {{
+    fn as_any(&self) -> &dyn Any {{
+        self
+    }}
+
+    fn update(&mut self, _object: &Object, _delta: Duration) {{}}
+}}
+register_script_component!({type_name});
+"#
     )
 }
 
@@ -243,119 +287,6 @@ fn open_external_editor(_path: &Path) -> Result<String, String> {
     Err("Opening local Rust scripts is unavailable in the browser.".to_owned())
 }
 
-fn start_compile(tools: &mut ScriptTools) {
-    if tools.compile_receiver.is_some() {
-        return;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let root = match find_project_root() {
-            Ok(root) => root,
-            Err(error) => {
-                tools.status = error;
-                return;
-            }
-        };
-        let (sender, receiver) = mpsc::channel();
-        match thread::Builder::new()
-            .name("rust-script-compile".to_owned())
-            .spawn(move || {
-                let result = Command::new("cargo")
-                    .args(["build", "--lib", "--color", "never"])
-                    .args(script_runtime::compile_profile_args())
-                    .current_dir(&root)
-                    .output()
-                    .map_err(|error| format!("Could not run cargo build: {error}"))
-                    .and_then(|output| {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        let combined = [stdout.trim(), stderr.trim()]
-                            .into_iter()
-                            .filter(|text| !text.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if output.status.success() {
-                            Ok(combined)
-                        } else if combined.is_empty() {
-                            Err(format!("cargo build exited with {}.", output.status))
-                        } else {
-                            Err(combined)
-                        }
-                    });
-                let _ = sender.send((root, result));
-            }) {
-            Ok(_) => {
-                tools.compile_receiver = Some(receiver);
-                tools.status = "Compiling Rust scripts with cargo build...".to_owned();
-                tools.output.clear();
-            }
-            Err(error) => {
-                tools.status = format!("Could not start Rust script compilation: {error}");
-            }
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        tools.status = "Rust script compilation is unavailable in the browser.".to_owned();
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn find_project_root() -> Result<PathBuf, String> {
-    let current_directory = std::env::current_dir()
-        .map_err(|error| format!("Could not get the editor working directory: {error}"))?;
-    current_directory
-        .ancestors()
-        .find(|directory| {
-            directory.join("Cargo.toml").is_file() && directory.join("src/build.rs").is_file()
-        })
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "Could not locate the Rust project Cargo.toml.".to_owned())
-}
-
-fn poll_compile(tools: &mut ScriptTools) {
-    let result = tools.compile_receiver.as_ref().map(Receiver::try_recv);
-    match result {
-        Some(Ok((root, result))) => {
-            tools.compile_receiver = None;
-            tools.status = match result {
-                Ok(mut output) => {
-                    tools.output = if output.is_empty() {
-                        "cargo build completed successfully.".to_owned()
-                    } else {
-                        std::mem::take(&mut output)
-                    };
-                    match script_runtime::load_latest(&root) {
-                        Ok(count) => {
-                            format!(
-                                "Compilation succeeded; loaded {count} Rust script component(s)."
-                            )
-                        }
-                        Err(error) => {
-                            tools.output.push_str("\n\nRuntime loading failed: ");
-                            tools.output.push_str(&error);
-                            format!(
-                                "Compilation succeeded, but scripts could not be loaded: {error}"
-                            )
-                        }
-                    }
-                }
-                Err(output) => {
-                    tools.output = output;
-                    "Rust script compilation failed.".to_owned()
-                }
-            };
-        }
-        Some(Err(TryRecvError::Disconnected)) => {
-            tools.compile_receiver = None;
-            tools.status = "Rust script compilation stopped unexpectedly.".to_owned();
-        }
-        Some(Err(TryRecvError::Empty)) | None => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +299,36 @@ mod tests {
         );
         assert!(normalize_script_file_name("../Movement.rs").is_err());
         assert!(normalize_script_file_name("Movement.txt").is_err());
+        assert!(normalize_asset_name("../folder").is_err());
+        assert!(normalize_asset_name(".").is_err());
+        assert_eq!(normalize_asset_name(" New Folder ").unwrap(), "New Folder");
+    }
+
+    #[test]
+    fn folder_creation_reports_collisions_without_overwriting() {
+        let parent = std::env::temp_dir().join(format!(
+            "fractal-folder-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&parent).unwrap();
+        let mut tools = ScriptTools {
+            create: Some(Creation::Folder),
+            new_file_name: "Levels".to_owned(),
+            ..ScriptTools::default()
+        };
+        create_folder(&mut tools, &parent);
+        assert!(parent.join("Levels").is_dir());
+        assert!(tools.create.is_none());
+        tools.create = Some(Creation::Folder);
+        create_folder(&mut tools, &parent);
+        assert!(tools.status.contains("Could not create folder"));
+        assert_eq!(tools.create, Some(Creation::Folder));
+        fs::remove_dir(parent.join("Levels")).unwrap();
+        fs::remove_dir(parent).unwrap();
     }
 
     #[test]
@@ -375,8 +336,10 @@ mod tests {
         let source = script_template(Path::new("res/gameplay/movement.rs"));
 
         assert!(source.contains("pub struct ScriptMovement;"));
+        assert!(source.contains("    fn as_any(&self) -> &dyn Any {\n        self\n    }"));
         assert!(source.contains("pub const COMPONENT_NAME: &str = \"gameplay / movement\";"));
         assert!(source.contains("impl ScriptComponent for ScriptMovement"));
+        assert!(source.contains("fn update(&mut self, _object: &Object, _delta: Duration)"));
         assert!(source.contains("register_script_component!(ScriptMovement);"));
     }
 }

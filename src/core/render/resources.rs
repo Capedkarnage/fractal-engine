@@ -11,15 +11,37 @@ use wgpu::util::DeviceExt;
 use super::{model, primitives, texture};
 
 #[cfg(not(target_arch = "wasm32"))]
-fn local_asset_path(file_name: &str) -> std::path::PathBuf {
-    let source_path = std::path::Path::new("res").join(file_name);
+pub(crate) fn local_asset_path(file_name: &str) -> std::path::PathBuf {
+    local_asset_path_from(file_name, std::path::Path::new(""))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_asset_path_from(
+    file_name: &str,
+    working_directory: &std::path::Path,
+) -> std::path::PathBuf {
+    let source_path = working_directory.join("res").join(file_name);
     if source_path.is_file() {
-        source_path
-    } else {
-        std::path::Path::new(env!("OUT_DIR"))
-            .join("res")
-            .join(file_name)
+        return source_path;
     }
+
+    if working_directory
+        .join(crate::ProjectSettings::FILE_NAME)
+        .is_file()
+    {
+        return source_path;
+    }
+
+    let project_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("res")
+        .join(file_name);
+    if project_path.is_file() {
+        return project_path;
+    }
+
+    std::path::Path::new(env!("OUT_DIR"))
+        .join("res")
+        .join(file_name)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -41,7 +63,15 @@ pub async fn load_string(file_name: &str) -> anyhow::Result<String> {
         reqwest::get(url).await?.text().await?
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let txt = { std::fs::read_to_string(local_asset_path(file_name))? };
+    let txt = {
+        if crate::core::resource_pack::mounted() {
+            crate::core::resource_pack::read_project_text(
+                &std::path::Path::new("res").join(file_name),
+            )?
+        } else {
+            std::fs::read_to_string(local_asset_path(file_name))?
+        }
+    };
 
     Ok(txt)
 }
@@ -53,7 +83,15 @@ pub async fn load_binary(file_name: &str) -> anyhow::Result<Vec<u8>> {
         reqwest::get(url).await?.bytes().await?.to_vec()
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let data = { std::fs::read(local_asset_path(file_name))? };
+    let data = {
+        if crate::core::resource_pack::mounted() {
+            crate::core::resource_pack::read_project_file(
+                &std::path::Path::new("res").join(file_name),
+            )?
+        } else {
+            std::fs::read(local_asset_path(file_name))?
+        }
+    };
 
     Ok(data)
 }
@@ -408,5 +446,33 @@ mod tests {
                 .unwrap()
                 .contains("mtllib cube.mtl")
         );
+        assert_eq!(
+            super::local_asset_path_from(
+                "cube.obj",
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+            ),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("res/cube.obj")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn missing_external_project_assets_do_not_fall_back_to_engine_resources() {
+        let project = std::env::temp_dir().join(format!(
+            "fractal-assets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join(crate::ProjectSettings::FILE_NAME), "").unwrap();
+        assert_eq!(
+            super::local_asset_path_from("cube.obj", &project),
+            project.join("res/cube.obj")
+        );
+        std::fs::remove_file(project.join(crate::ProjectSettings::FILE_NAME)).unwrap();
+        std::fs::remove_dir(project).unwrap();
     }
 }

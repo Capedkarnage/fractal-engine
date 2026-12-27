@@ -32,6 +32,9 @@ struct BodyEntry3D {
     collider_handle: Option<ColliderHandle>,
     object: Object,
     signature: BodySignature3D,
+    previous_position: ChunkPosition3D,
+    current_position: ChunkPosition3D,
+    parent_identity: Option<usize>,
 }
 
 pub struct PhysicsWorld3D {
@@ -128,6 +131,8 @@ impl PhysicsWorld3D {
                 mass: dynamic_body.map_or(1.0, |body| body.mass()),
                 collider,
             };
+            let local_position = ChunkPosition3D::from_3d(&transform);
+            let parent_identity = object.parent().map(|parent| parent.identity());
             drop(transform);
             let (world_position, body_rotation) = world_pose_3d(object);
             let physics_origin = *self.physics_origin.get_or_insert(world_position);
@@ -157,10 +162,20 @@ impl PhysicsWorld3D {
                         collider_handle,
                         object: object.clone_handle(),
                         signature,
+                        previous_position: local_position,
+                        current_position: local_position,
+                        parent_identity,
                     },
                 );
             }
 
+            let entry = self.bodies.get_mut(&identity).unwrap();
+            if entry.current_position != local_position || entry.parent_identity != parent_identity
+            {
+                entry.current_position = local_position;
+                entry.parent_identity = parent_identity;
+            }
+            entry.previous_position = entry.current_position;
             let handle = self.bodies[&identity].handle;
             if let Some(body_settings) = dynamic_body {
                 if let Some(body) = self.rapier.bodies.get_mut(handle) {
@@ -248,6 +263,10 @@ impl PhysicsWorld3D {
                 world_position,
                 cgmath::Quaternion::new(rotation[3], rotation[0], rotation[1], rotation[2]),
             );
+            if let Some(transform) = object.get_component::<Transform3D>() {
+                self.bodies.get_mut(&identity).unwrap().current_position =
+                    ChunkPosition3D::from_3d(&transform);
+            }
             if let Some(mut settings) = object.get_component_mut::<RigidBody3D>() {
                 let linear_velocity = body.linvel();
                 settings.set_linear_velocity([
@@ -274,6 +293,65 @@ impl PhysicsWorld3D {
             })
             .collect();
         self.dispatch_collision_events(&collision_objects);
+    }
+
+    pub(crate) fn apply_render_interpolation(&mut self, alpha: f32) {
+        let alpha = f64::from(alpha.clamp(0.0, 1.0));
+        for entry in self
+            .bodies
+            .values_mut()
+            .filter(|entry| entry.signature.dynamic)
+        {
+            let parent_identity = entry.object.parent().map(|parent| parent.identity());
+            let active = entry
+                .object
+                .component_status::<RigidBody3D>()
+                .is_some_and(|status| status.is_active());
+            if let Some(mut transform) = entry.object.get_component_mut::<Transform3D>() {
+                let position = ChunkPosition3D::from_3d(&transform);
+                if !active
+                    || entry.current_position != position
+                    || entry.parent_identity != parent_identity
+                {
+                    entry.previous_position = position;
+                    entry.current_position = position;
+                    entry.parent_identity = parent_identity;
+                    transform.set_render_position(None);
+                } else {
+                    let delta = entry.current_position.relative_offset(entry.previous_position);
+                    transform
+                        .set_render_position(Some(entry.previous_position.translated_by(delta * alpha)));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_render_interpolation(&self) {
+        for entry in self
+            .bodies
+            .values()
+            .filter(|entry| entry.signature.dynamic)
+        {
+            if let Some(mut transform) = entry.object.get_component_mut::<Transform3D>() {
+                transform.set_render_position(None);
+            }
+        }
+    }
+
+    pub(crate) fn reset_render_interpolation(&mut self) {
+        for entry in self
+            .bodies
+            .values_mut()
+            .filter(|entry| entry.signature.dynamic)
+        {
+            entry.parent_identity = entry.object.parent().map(|parent| parent.identity());
+            if let Some(mut transform) = entry.object.get_component_mut::<Transform3D>() {
+                let position = ChunkPosition3D::from_3d(&transform);
+                entry.previous_position = position;
+                entry.current_position = position;
+                transform.set_render_position(None);
+            }
+        }
     }
 
     fn remove_body(&mut self, identity: usize) {
@@ -529,6 +607,79 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use super::*;
+
+    #[test]
+    fn render_interpolation_smooths_motion_without_changing_physics_or_serialization() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Player");
+        let mut transform = Transform3D::new();
+        transform.set_chunk_size(8192.0);
+        transform.override_chunk(cgmath::Vector3::new(1_000_000_000, 0, 0));
+        transform.override_position(cgmath::Vector3::new(4095.95, 0.0, 0.0));
+        let start = ChunkPosition3D::from_3d(&transform);
+        object.add_component(transform);
+        let mut body = RigidBody3D::new();
+        body.set_linear_velocity([2.0, 0.0, 0.0]);
+        object.add_component(body);
+        let mut physics = PhysicsWorld3D::new();
+        physics.set_gravity([0.0, 0.0, 0.0]);
+        physics.step(&scene, Duration::from_millis(100));
+        let actual = ChunkPosition3D::from_3d(&object.get_component::<Transform3D>().unwrap());
+        assert!((actual.relative_to(start).x - 0.2).abs() < 0.002);
+
+        physics.apply_render_interpolation(0.5);
+        let transform = object.get_component::<Transform3D>().unwrap();
+        let rendered = transform.render_position();
+        assert!((rendered.relative_to(start).x - 0.1).abs() < 0.002);
+        assert_eq!(ChunkPosition3D::from_3d(&transform), actual);
+        let serialized = ron::ser::to_string(&*transform).unwrap();
+        assert!(!serialized.contains("render_position"));
+        drop(transform);
+        physics.clear_render_interpolation();
+        assert_eq!(object.get_component::<Transform3D>().unwrap().render_position(), actual);
+        physics.step(&scene, Duration::from_millis(100));
+        physics.apply_render_interpolation(0.0);
+        assert_eq!(object.get_component::<Transform3D>().unwrap().render_position(), actual);
+        physics.apply_render_interpolation(0.5);
+        let next = object.get_component::<Transform3D>().unwrap().render_position();
+        assert!((next.relative_to(start).x - 0.3).abs() < 0.002);
+        physics.clear_render_interpolation();
+    }
+
+    #[test]
+    fn render_interpolation_does_not_sweep_across_teleports() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Player");
+        object.add_component(Transform3D::new());
+        let mut body = RigidBody3D::new();
+        body.set_linear_velocity([2.0, 0.0, 0.0]);
+        object.add_component(body);
+        let mut physics = PhysicsWorld3D::new();
+        physics.set_gravity([0.0, 0.0, 0.0]);
+        physics.step(&scene, Duration::from_millis(100));
+        object.get_component_mut::<Transform3D>().unwrap()
+            .override_position(cgmath::Vector3::new(100.0, 0.0, 0.0));
+        physics.apply_render_interpolation(0.5);
+        let transform = object.get_component::<Transform3D>().unwrap();
+        assert_eq!(transform.render_position(), ChunkPosition3D::from_3d(&transform));
+    }
+
+    #[test]
+    fn resetting_interpolation_does_not_rewind_after_pause() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Player");
+        object.add_component(Transform3D::new());
+        let mut body = RigidBody3D::new();
+        body.set_linear_velocity([2.0, 0.0, 0.0]);
+        object.add_component(body);
+        let mut physics = PhysicsWorld3D::new();
+        physics.set_gravity([0.0, 0.0, 0.0]);
+        physics.step(&scene, Duration::from_millis(100));
+        physics.reset_render_interpolation();
+        physics.apply_render_interpolation(0.0);
+        let transform = object.get_component::<Transform3D>().unwrap();
+        assert_eq!(transform.render_position(), ChunkPosition3D::from_3d(&transform));
+    }
 
     #[test]
     fn collider_offsets_are_applied_to_the_local_pose() {
