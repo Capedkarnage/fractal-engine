@@ -1500,74 +1500,84 @@ fn draw_toolbar(
         return;
     }
 
-    let centered_group = &children[1];
-    let centered_children = centered_group.children().collect::<Vec<_>>();
-    let is_horizontal_group = centered_group
-        .get_component::<EguiWidget>()
-        .is_some_and(|widget| matches!(widget.kind(), EguiWidgetKind::Horizontal));
-    let button_widths = centered_children
-        .iter()
-        .map(|child| {
-            let Some(widget) = child.get_component::<EguiWidget>() else {
-                return ui.spacing().interact_size.x;
-            };
-            let EguiWidgetKind::Button { text } = widget.kind() else {
-                return ui.spacing().interact_size.x;
-            };
-            let font_id = ui.style().text_styles[&egui::TextStyle::Button].clone();
-            let text_color = ui.visuals().text_color();
-            let text_width = ui
-                .painter()
-                .layout_no_wrap(text.clone(), font_id, text_color)
-                .size()
-                .x;
-            (text_width + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x)
-        })
-        .sum::<f32>()
-        + ui.spacing().item_spacing.x * centered_children.len().saturating_sub(1) as f32;
+    let bar = ui.max_rect();
+    let row_height = bar.height().max(ui.spacing().interact_size.y);
+    let id_base = ui.scope_id().with("toolbar_zones");
 
-    ui.columns(3, |columns| {
-        draw_object(
-            &mut columns[0],
-            &children[0],
-            scene,
-            selected,
-            tree_root,
-            viewport_rect,
-        );
-        columns[1].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            if is_horizontal_group {
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - button_widths) * 0.5).max(0.0));
-                    draw_children(
-                        ui,
-                        &centered_children,
-                        scene,
-                        selected,
-                        tree_root,
-                        viewport_rect,
-                    );
-                });
-            } else {
-                draw_object(
-                    ui,
-                    centered_group,
-                    scene,
-                    selected,
-                    tree_root,
-                    viewport_rect,
-                );
-            }
-        });
-        draw_children(
-            &mut columns[2],
-            &children[2..],
-            scene,
-            selected,
-            tree_root,
-            viewport_rect,
-        );
+    let left_id = id_base.with("left_w");
+    let mid_id = id_base.with("mid_w");
+    let right_id = id_base.with("right_w");
+
+    let (prev_left, prev_mid, prev_right) = ui.ctx().data(|d| {
+        (
+            d.get_temp::<f32>(left_id).unwrap_or(140.0),
+            d.get_temp::<f32>(mid_id).unwrap_or(220.0),
+            d.get_temp::<f32>(right_id).unwrap_or(340.0),
+        )
     });
+
+    let left_rect = egui::Rect::from_min_size(bar.min, egui::vec2((prev_left + 8.0).min(bar.width()), row_height));
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(left_id)
+            .max_rect(left_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    draw_object(&mut left_ui, &children[0], scene, selected, tree_root, viewport_rect);
+    let measured_left = left_ui.min_rect().width().min(bar.width());
+
+    let right_children = &children[2..];
+    let mut measured_right = 0.0;
+    if !right_children.is_empty() {
+        let right_w = (prev_right + 8.0).min(bar.width());
+        let right_rect = egui::Rect::from_min_size(
+            egui::pos2((bar.right() - right_w).max(bar.left()), bar.top()),
+            egui::vec2(right_w, row_height),
+        );
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(right_id)
+                .max_rect(right_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        draw_children(&mut right_ui, right_children, scene, selected, tree_root, viewport_rect);
+        measured_right = right_ui.min_rect().width().min(bar.width());
+    }
+
+    let min_x = bar.left() + measured_left + ui.spacing().item_spacing.x;
+    let max_x = bar.right() - measured_right - ui.spacing().item_spacing.x;
+    let mid_w = (prev_mid + 8.0).min(bar.width());
+    let ideal_x = bar.center().x - mid_w * 0.5;
+    let mid_x = ideal_x.clamp(min_x, (max_x - mid_w).max(min_x));
+    let mid_rect = egui::Rect::from_min_size(
+        egui::pos2(mid_x, bar.top()),
+        egui::vec2(mid_w.max(1.0), row_height),
+    );
+    let mut mid_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(mid_id)
+            .max_rect(mid_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    draw_object(&mut mid_ui, &children[1], scene, selected, tree_root, viewport_rect);
+    let measured_mid = mid_ui.min_rect().width().min(bar.width());
+
+    ui.allocate_rect(
+        egui::Rect::from_min_size(bar.min, egui::vec2(bar.width(), row_height)),
+        egui::Sense::hover(),
+    );
+
+    let changed = (measured_left - prev_left).abs() > 0.5
+        || (measured_mid - prev_mid).abs() > 0.5
+        || (measured_right - prev_right).abs() > 0.5;
+    if changed {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(left_id, measured_left);
+            d.insert_temp(mid_id, measured_mid);
+            d.insert_temp(right_id, measured_right);
+        });
+        ui.ctx().request_repaint();
+    }
 }
 
 #[derive(Clone)]

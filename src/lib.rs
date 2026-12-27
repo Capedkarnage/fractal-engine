@@ -480,12 +480,17 @@ impl<G: Game> State<G> {
                     (message, result, true)
                 }
                 command @ (EditorCommand::RestoreScene { .. }
+                | EditorCommand::UndoScene { .. }
                 | EditorCommand::RestoreSceneAtSource { .. }) => {
                     let (serialized, preserved_roots, source_path, source_is_local, message) =
                         match command {
                             EditorCommand::RestoreScene { serialized, preserved_roots } => (
                                 serialized, preserved_roots, self.scene.source_path().map(PathBuf::from),
                                 self.scene.source_is_local(), "Scene restored",
+                            ),
+                            EditorCommand::UndoScene { serialized, preserved_roots } => (
+                                serialized, preserved_roots, self.scene.source_path().map(PathBuf::from),
+                                self.scene.source_is_local(), "Scene edit undone",
                             ),
                             EditorCommand::RestoreSceneAtSource {
                                 serialized, preserved_roots, source_path, source_is_local,

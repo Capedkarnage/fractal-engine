@@ -36,6 +36,11 @@ camera speed, asset filter, console state, and panel sizes, are saved per
 project in `.fractal`. The editor opens the configured main scene on startup;
 if it cannot load, it builds the project scripts and retries.
 
+Use **Ctrl+Z** or **Edit > Undo** to undo scene edits. A drag is one undo step.
+The history holds 64 steps by default; change this in **File > Editor Settings**.
+History is cleared when changing scenes. Asset-file operations and project
+settings are not part of scene undo.
+
 **Ctrl+S** and File > Save save the current scene, prompting for a path when
 needed. They do not apply pending Game Settings. **F2** renames the selected
 object; **Delete** removes it and its children. The scene-tree context menu

@@ -112,7 +112,7 @@ impl Camera {
         Self {
             mode,
             active: true,
-            fov_y_degrees: 45.0,
+            fov_y_degrees: 58.72,
             orthographic_size: default_orthographic_size(),
             aspect_ratio,
             near: 0.1,

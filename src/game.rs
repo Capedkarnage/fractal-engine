@@ -53,6 +53,11 @@ pub enum EditorCommand {
         serialized: String,
         preserved_roots: Vec<Object>,
     },
+    /// Restore a previous editor scene state without changing the scene source.
+    UndoScene {
+        serialized: String,
+        preserved_roots: Vec<Object>,
+    },
     /// Restore a previously visited editor scene and its original asset context.
     RestoreSceneAtSource {
         serialized: String,

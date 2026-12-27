@@ -23,13 +23,14 @@ use engine::{
             StaticBody2D, StaticBody3D,
         },
         render::AntiAliasing,
-        scene::{Component, ComponentType, Object, Scene},
+        scene::{Component, ComponentType, Object, ObjectReference, Scene},
         transform::{Transform2D, Transform3D},
     },
     egui,
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -449,6 +450,60 @@ struct SceneChangeInFlight {
     source_path: Option<PathBuf>,
 }
 
+#[derive(Clone)]
+struct UndoSnapshot {
+    serialized: String,
+    selection: Option<ObjectReference>,
+}
+
+struct UndoHistory {
+    limit: usize,
+    entries: VecDeque<UndoSnapshot>,
+    current: Option<UndoSnapshot>,
+    grouping: bool,
+}
+
+impl Default for UndoHistory {
+    fn default() -> Self {
+        Self { limit: 64, entries: VecDeque::new(), current: None, grouping: false }
+    }
+}
+
+impl UndoHistory {
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.max(1);
+        while self.entries.len() > self.limit {
+            self.entries.pop_front();
+        }
+    }
+
+    fn reset(&mut self, snapshot: UndoSnapshot) {
+        self.entries.clear();
+        self.current = Some(snapshot);
+        self.grouping = false;
+    }
+
+    fn observe(&mut self, snapshot: UndoSnapshot, interacting: bool) {
+        if let Some(current) = &mut self.current {
+            if current.serialized != snapshot.serialized {
+                if !self.grouping {
+                    self.entries.push_back(current.clone());
+                    while self.entries.len() > self.limit {
+                        self.entries.pop_front();
+                    }
+                }
+                self.grouping = interacting;
+            } else if !interacting {
+                self.grouping = false;
+            }
+        }
+        self.current = Some(snapshot);
+        if !interacting {
+            self.grouping = false;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct EditorRenderOptions {
@@ -472,6 +527,7 @@ struct EditorOptions {
     camera_speed: f32,
     asset_filter: AssetFilter,
     console_collapsed: bool,
+    undo_limit: usize,
     #[cfg(not(target_arch = "wasm32"))]
     export_target: project_export::ExportTarget,
 }
@@ -484,6 +540,7 @@ impl Default for EditorOptions {
             camera_speed: 6.0,
             asset_filter: AssetFilter::default(),
             console_collapsed: false,
+            undo_limit: 64,
             #[cfg(not(target_arch = "wasm32"))]
             export_target: project_export::ExportTarget::default(),
         }
@@ -496,6 +553,7 @@ impl EditorOptions {
             && self.camera_speed.is_finite()
             && (0.5..=1000.0).contains(&self.camera_speed)
             && !(self.render.wireframe && self.render.overlay)
+            && self.undo_limit > 0
     }
 }
 
@@ -576,9 +634,103 @@ struct EngineEditor {
     render_options: EditorRenderOptions,
     restore_render_options: bool,
     startup_scene_error: Option<String>,
+    undo_history: UndoHistory,
+    undo_in_flight: Option<UndoSnapshot>,
+    undo_restored: bool,
+    undo_interacting: bool,
+    undo_reset_after_load: bool,
+    undo_resume_after_play: bool,
+    undo_refresh_after_settings: bool,
+    undo_tracking_error: Option<String>,
+    editor_settings_open: Rc<Cell<bool>>,
+    requested_undo: Rc<Cell<bool>>,
 }
 
 impl EngineEditor {
+    fn capture_undo_snapshot(&mut self, scene: &Scene) -> Option<UndoSnapshot> {
+        match scene.serialize_excluding_roots(&self.editor_roots) {
+            Ok(serialized) => {
+                self.undo_tracking_error = None;
+                let selection = self.selected_object.borrow().as_ref()
+                    .filter(|selected| scene.descendants().any(|object| object.is_same_object(selected)))
+                    .map(ObjectReference::from_object);
+                Some(UndoSnapshot { serialized, selection })
+            }
+            Err(error) => {
+                let message = format!("Cannot track undo history: {error:#}");
+                if self.undo_tracking_error.as_deref() != Some(&message) {
+                    self.set_status(message.clone());
+                    self.undo_tracking_error = Some(message);
+                }
+                self.undo_history.entries.clear();
+                self.undo_history.current = None;
+                self.undo_history.grouping = false;
+                None
+            }
+        }
+    }
+
+    fn observe_undo(&mut self, scene: &Scene, interacting: bool) {
+        if self.simulation_state.get() != SimulationState::Stopped
+            || self.play_snapshot.is_some()
+            || self.undo_in_flight.is_some()
+        {
+            return;
+        }
+        if let Some(snapshot) = self.capture_undo_snapshot(scene) {
+            self.undo_history.observe(snapshot, interacting);
+        }
+    }
+
+    fn request_undo(&mut self, scene: &Scene) {
+        if self.simulation_state.get() != SimulationState::Stopped
+            || self.play_snapshot.is_some()
+            || self.undo_in_flight.is_some()
+            || self.pending_scene_open.is_some()
+            || self.scene_change_in_flight.is_some()
+            || self.build_receiver.is_some()
+            || self.pending_commands.borrow().iter().any(|command| {
+                !matches!(command, EditorCommand::ToggleRenderMode(_))
+            })
+        {
+            self.set_status("Wait for the current operation to finish before undoing.");
+            return;
+        }
+        self.observe_undo(scene, false);
+        if self.undo_tracking_error.is_some() {
+            return;
+        }
+        let Some(snapshot) = self.undo_history.entries.back().cloned() else {
+            self.set_status("Nothing to undo.");
+            return;
+        };
+        self.pending_commands.borrow_mut().push(EditorCommand::UndoScene {
+            serialized: snapshot.serialized.clone(),
+            preserved_roots: self.editor_roots.clone(),
+        });
+        self.undo_in_flight = Some(snapshot);
+    }
+
+    fn draw_editor_settings(&mut self, ui: &mut egui::Ui) {
+        let mut open = self.editor_settings_open.get();
+        if !open {
+            return;
+        }
+        egui::Window::new("Editor Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .show(ui.ctx(), |ui| {
+                let mut limit = self.undo_history.limit;
+                ui.horizontal(|ui| {
+                    ui.label("Undo history size");
+                    ui.add(egui::DragValue::new(&mut limit).range(1..=usize::MAX));
+                });
+                ui.weak("Larger histories use more memory.");
+                self.undo_history.set_limit(limit);
+            });
+        self.editor_settings_open.set(open);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn initialize_editor_options(&mut self) {
         if self.project_root.as_os_str().is_empty() {
@@ -605,6 +757,7 @@ impl EngineEditor {
         };
         self.transform_gizmos.apply_settings(&options.gizmo);
         self.editor_camera_speed = options.camera_speed;
+        self.undo_history.set_limit(options.undo_limit);
         self.render_options = options.render.clone();
         self.restore_render_options = true;
         self.export_target = options.export_target;
@@ -637,6 +790,7 @@ impl EngineEditor {
                 .and_then(|object| object.get_component::<EguiWidget>())
                 .is_some_and(|widget| widget.console_collapsed()),
             export_target: self.export_target,
+            undo_limit: self.undo_history.limit,
         };
         if self.editor_options_saved.as_ref() == Some(&options)
             || self.editor_options_attempted.as_ref() == Some(&options)
@@ -789,6 +943,15 @@ impl EngineEditor {
             EguiWidget::menu_button("File"),
         );
 
+        let mut edit_menu = Self::add_widget(
+            &mut file_group,
+            "Edit Menu",
+            EguiWidget::menu_button("Edit"),
+        );
+        let undo_button = Self::add_widget(&mut edit_menu, "Undo", EguiWidget::button("Undo"));
+        let requested_undo = Rc::clone(&self.requested_undo);
+        undo_button.activated().connect(move |_| requested_undo.set(true));
+
         let save_button =
             Self::add_widget(&mut file_menu, "Save Scene", EguiWidget::button("Save"));
         let requested_save = Rc::clone(&self.requested_save);
@@ -813,6 +976,14 @@ impl EngineEditor {
             .activated()
             .connect(move |_| game_settings_open.set(true));
 
+        let editor_settings = Self::add_widget(
+            &mut file_menu,
+            "Editor Settings",
+            EguiWidget::button("Editor Settings"),
+        );
+        let editor_settings_open = Rc::clone(&self.editor_settings_open);
+        editor_settings.activated().connect(move |_| editor_settings_open.set(true));
+
         #[cfg(not(target_arch = "wasm32"))]
         {
             for (title, action) in [
@@ -835,6 +1006,12 @@ impl EngineEditor {
             "Playback Controls",
             EguiWidget::horizontal(),
         );
+        let build = Self::add_widget(&mut playback_group, "Build", EguiWidget::button("Build"));
+        let requested_build = Rc::clone(&self.requested_build);
+        build
+            .activated()
+            .connect(move |_| requested_build.set(true));
+
         for (label, action) in [
             ("Play", PlaybackAction::Play),
             ("Pause", PlaybackAction::Pause),
@@ -868,11 +1045,6 @@ impl EngineEditor {
             });
             self.render_mode_buttons.push((button.clone_handle(), mode));
         }
-        let build = Self::add_widget(&mut render_group, "Build", EguiWidget::button("Build"));
-        let requested_build = Rc::clone(&self.requested_build);
-        build
-            .activated()
-            .connect(move |_| requested_build.set(true));
 
         let mut inspector = Self::add_widget(
             &mut editor_root,
@@ -1488,7 +1660,9 @@ impl EngineEditor {
                 SimulationState::Running => {}
                 SimulationState::Paused => self.simulation_state.set(SimulationState::Running),
                 SimulationState::Stopped => {
-                    if self.pending_scene_open.is_some() || self.scene_change_in_flight.is_some() {
+                    if self.pending_scene_open.is_some() || self.scene_change_in_flight.is_some()
+                        || self.undo_in_flight.is_some()
+                    {
                         self.set_status("Wait for the scene to finish opening before playing.");
                         return;
                     }
@@ -2375,10 +2549,37 @@ impl Game for EngineEditor {
         self.initialize_editor_options();
         *self.selected_object.borrow_mut() = initial_selection;
         self.capture_scene_baseline(scene, scene.source_path().is_some());
+        self.observe_undo(scene, false);
         Ok(())
     }
 
     fn scene_changed(&mut self, scene: &Scene) {
+        let refresh_undo = std::mem::take(&mut self.undo_resume_after_play)
+            | std::mem::take(&mut self.undo_refresh_after_settings);
+        if self.undo_restored {
+            self.undo_restored = false;
+            if let Some(snapshot) = self.undo_in_flight.take() {
+                self.undo_history.entries.pop_back();
+                *self.selected_object.borrow_mut() = snapshot.selection.as_ref().and_then(|reference| {
+                    self.editor_roots.first().and_then(|root| reference.resolve(root))
+                });
+            }
+            if let Some(snapshot) = self.capture_undo_snapshot(scene) {
+                self.undo_history.current = Some(snapshot);
+                self.undo_history.grouping = false;
+            }
+        } else if std::mem::take(&mut self.undo_reset_after_load) {
+            if let Some(snapshot) = self.capture_undo_snapshot(scene) {
+                self.undo_history.reset(snapshot);
+            }
+        } else if refresh_undo {
+            if let Some(snapshot) = self.capture_undo_snapshot(scene) {
+                self.undo_history.current = Some(snapshot);
+                self.undo_history.grouping = false;
+            }
+        } else {
+            self.observe_undo(scene, self.undo_interacting);
+        }
         if std::mem::take(&mut self.refresh_scene_baseline) {
             self.capture_scene_baseline(scene, self.saved_scene_path.is_some() || scene.source_path().is_some());
         }
@@ -2443,6 +2644,7 @@ impl Game for EngineEditor {
         if self.scene_change_in_flight.as_ref().is_some_and(|change| change.expected_message == message) {
             let change = self.scene_change_in_flight.take().unwrap();
             if result.is_ok() {
+                self.undo_reset_after_load = true;
                 self.refresh_scene_baseline = true;
                 self.saved_scene_path = None;
                 self.scene_file_path = change.source_path.as_ref()
@@ -2458,11 +2660,22 @@ impl Game for EngineEditor {
             }
         }
         if message == "Scene restored" && result.is_ok() {
+            self.undo_resume_after_play = true;
             self.play_snapshot = None;
             if std::mem::take(&mut self.restore_clean_baseline_after_play) {
                 self.refresh_scene_baseline = true;
             }
             *self.selected_object.borrow_mut() = self.scene_tree_root.clone();
+        }
+        if message == "Scene edit undone" {
+            if result.is_ok() {
+                self.undo_restored = true;
+            } else {
+                self.undo_in_flight = None;
+            }
+        }
+        if message == "Game settings updated" && result.is_ok() {
+            self.undo_refresh_after_settings = true;
         }
         let status = match result {
             Ok(()) => message.to_owned(),
@@ -2534,16 +2747,21 @@ impl Game for EngineEditor {
         let shortcuts_enabled = self.leave_action.is_none()
             && self.scene_file_action.get().is_none()
             && !self.game_settings_open.get()
+            && !self.editor_settings_open.get()
             && self.pending_scene_open.is_none()
             && self.scene_change_in_flight.is_none()
+            && self.undo_in_flight.is_none()
             && !asset_dialog_open;
-        let (save_shortcut, rename_shortcut, delete_shortcut) = ui.input(|input| {
+        let (save_shortcut, rename_shortcut, delete_shortcut, undo_shortcut) = ui.input(|input| {
             (
                 input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.shift
                     && input.key_pressed(egui::Key::S),
                 !input.modifiers.any() && input.key_pressed(egui::Key::F2),
                 !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command
                     && input.key_pressed(egui::Key::Delete),
+                (input.modifiers.command || input.modifiers.ctrl)
+                    && !input.modifiers.alt && !input.modifiers.shift
+                    && input.key_pressed(egui::Key::Z),
             )
         });
         if shortcuts_enabled && save_shortcut {
@@ -2552,6 +2770,9 @@ impl Game for EngineEditor {
         let editing_shortcuts = shortcuts_enabled
             && self.simulation_state.get() == SimulationState::Stopped
             && !ui.ctx().text_edit_focused();
+        if editing_shortcuts && undo_shortcut {
+            self.requested_undo.set(true);
+        }
         let asset_browser_focused = self.file_explorer_widget.as_ref()
             .and_then(|browser| browser.get_component::<EguiWidget>())
             .is_some_and(|widget| widget.asset_browser_has_focus());
@@ -2609,7 +2830,7 @@ impl Game for EngineEditor {
         if let Some(editor_ui) = &self.editor_ui_root {
             self.viewport_rect = ui.add_enabled_ui(
                 self.leave_save_state.is_none() && self.pending_scene_open.is_none()
-                    && self.scene_change_in_flight.is_none(),
+                    && self.scene_change_in_flight.is_none() && self.undo_in_flight.is_none(),
                 |ui| scene.egui_ui_in_editor(
                     ui,
                     &mut selected,
@@ -2630,6 +2851,7 @@ impl Game for EngineEditor {
         #[cfg(not(target_arch = "wasm32"))]
         self.save_editor_options(ui.ctx());
         self.draw_game_settings(ui);
+        self.draw_editor_settings(ui);
         self.draw_scene_file_dialog(ui);
         if let Some(path) = self.dialog_scene_open.take() {
             self.begin_leave(LeaveAction::Open(SceneOpenTarget::File { path, back: false }));
@@ -2676,8 +2898,18 @@ impl Game for EngineEditor {
             widget.commit_pending_rename();
         }
         self.process_inspector_requests(scene);
+        self.undo_interacting = ui.input(|input| input.pointer.primary_down())
+            || ui.ctx().text_edit_focused();
+        self.observe_undo(scene, self.undo_interacting);
         if save_requested {
             self.save_current_scene(scene);
+        }
+        if self.requested_undo.take() {
+            if shortcuts_enabled && !ui.ctx().text_edit_focused() {
+                self.request_undo(scene);
+            } else {
+                self.set_status("Finish the current operation before undoing.");
+            }
         }
         if self.requested_build.take() {
             self.start_build(false);
@@ -2860,6 +3092,187 @@ mod tests {
         transform::Transform3D,
     };
     use engine::{EditorCommand, Game, ProjectSettings};
+
+    fn undo_snapshot(value: usize) -> super::UndoSnapshot {
+        super::UndoSnapshot { serialized: value.to_string(), selection: None }
+    }
+
+    #[test]
+    fn undo_history_is_bounded_and_can_be_increased_or_reduced() {
+        let mut history = super::UndoHistory::default();
+        history.observe(undo_snapshot(0), false);
+        for value in 1..=70 {
+            history.observe(undo_snapshot(value), false);
+        }
+        assert_eq!(history.entries.len(), 64);
+        assert_eq!(history.entries.front().unwrap().serialized, "6");
+        history.set_limit(100);
+        for value in 71..=110 {
+            history.observe(undo_snapshot(value), false);
+        }
+        assert_eq!(history.entries.len(), 100);
+        history.set_limit(3);
+        assert_eq!(history.entries.len(), 3);
+        assert_eq!(history.entries.front().unwrap().serialized, "107");
+    }
+
+    #[test]
+    fn older_editor_options_default_to_64_undo_steps() {
+        let options: super::EditorOptions = ron::from_str("(camera_speed: 12.0)").unwrap();
+        assert_eq!(options.undo_limit, 64);
+        assert!(options.is_valid());
+    }
+
+    #[test]
+    fn undo_history_groups_continuous_interactions() {
+        let mut history = super::UndoHistory::default();
+        history.observe(undo_snapshot(0), false);
+        history.observe(undo_snapshot(1), true);
+        history.observe(undo_snapshot(2), true);
+        history.observe(undo_snapshot(3), false);
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries.back().unwrap().serialized, "0");
+        history.observe(undo_snapshot(4), false);
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries.back().unwrap().serialized, "3");
+    }
+
+    #[test]
+    fn undo_restores_scene_and_selection_and_keeps_history_on_failure() {
+        let path = std::env::temp_dir().join(format!("fractal-undo-{}.fscn", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "saved scene").unwrap();
+        let mut scene = Scene::new();
+        let object = scene.create_object("Original");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        editor.saved_scene_path = Some(path.clone());
+        editor.editor_scene_saved(&scene, &path);
+        *editor.selected_object.borrow_mut() = Some(object.clone_handle());
+        editor.observe_undo(&scene, false);
+        object.set_name("Changed");
+        editor.scene_changed(&scene);
+        assert!(editor.scene_has_unsaved_changes(&scene));
+        editor.request_undo(&scene);
+        let commands = editor.take_editor_commands();
+        let [EditorCommand::UndoScene { serialized, preserved_roots }] = commands.as_slice() else {
+            panic!("expected an undo command");
+        };
+        let mut restored: Scene = ron::from_str(serialized).unwrap();
+        for root in preserved_roots {
+            assert!(restored.add_root(root.clone_handle()));
+        }
+        editor.editor_command_result("Scene edit undone", Err("assets unavailable".into()));
+        assert_eq!(editor.undo_history.entries.len(), 1);
+        editor.request_undo(&scene);
+        editor.take_editor_commands();
+        editor.editor_command_result("Scene edit undone", Ok(()));
+        editor.scene_changed(&restored);
+        assert_eq!(restored.find_object("Original").unwrap().name(), "Original");
+        assert_eq!(editor.selected_object.borrow().as_ref().unwrap().name(), "Original");
+        assert!(editor.undo_history.entries.is_empty());
+        assert!(editor.undo_history.current.is_some());
+        assert!(!editor.scene_has_unsaved_changes(&restored));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn undo_history_resets_for_scene_navigation_but_survives_play_restore() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Original");
+        let mut editor = EngineEditor::default();
+        editor.observe_undo(&scene, false);
+        object.set_name("Changed");
+        editor.scene_changed(&scene);
+        assert_eq!(editor.undo_history.entries.len(), 1);
+        editor.undo_resume_after_play = true;
+        editor.scene_changed(&scene);
+        assert_eq!(editor.undo_history.entries.len(), 1);
+        editor.undo_reset_after_load = true;
+        editor.scene_changed(&scene);
+        assert!(editor.undo_history.entries.is_empty());
+    }
+
+    #[test]
+    fn control_z_queues_undo_for_a_scene_edit() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Original");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        *editor.selected_object.borrow_mut() = Some(object.clone_handle());
+        let context = egui::Context::default();
+        let frame = |editor: &mut EngineEditor, events| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.egui_ui(ui, &scene),
+            );
+            output.textures_delta.clear();
+        };
+        frame(&mut editor, vec![]);
+        object.set_name("Changed");
+        frame(&mut editor, vec![]);
+        frame(&mut editor, vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+            egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ]);
+        assert!(matches!(editor.take_editor_commands().as_slice(),
+            [EditorCommand::UndoScene { serialized, .. }] if serialized.contains("Original")));
+    }
+
+    #[test]
+    fn editor_settings_are_available_from_the_file_menu() {
+        let mut scene = Scene::new();
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        let button = scene.find_object("Editor Settings").expect("editor settings menu item");
+        button.activated().emit(&());
+        assert!(editor.editor_settings_open.get());
+        let context = egui::Context::default();
+        let mut frame = |events| {
+            context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.draw_editor_settings(ui),
+            )
+        };
+        let mut output = frame(vec![]);
+        output.textures_delta.clear();
+        let mut output = frame(vec![]);
+        let has_limit = output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Undo history size"
+        ));
+        let value = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "64" => Some(text.pos + egui::vec2(3.0, 6.0)),
+            _ => None,
+        }).expect("undo limit value");
+        output.textures_delta.clear();
+        assert!(has_limit);
+        let mut output = frame(vec![egui::Event::PointerMoved(value), egui::Event::PointerButton {
+            pos: value, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+        }]);
+        output.textures_delta.clear();
+        let end = value + egui::vec2(120.0, 0.0);
+        let mut output = frame(vec![egui::Event::PointerMoved(end)]);
+        output.textures_delta.clear();
+        let mut output = frame(vec![egui::Event::PointerButton {
+            pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        output.textures_delta.clear();
+        drop(frame);
+        assert!(editor.undo_history.limit > 64);
+    }
     use std::time::Duration;
 
     #[test]
@@ -3161,6 +3574,7 @@ mod tests {
         let gizmo = ron::from_str("(tool: Scale, space: World, snap: true, move_snap: 2.0, rotate_snap: 30.0, scale_snap: 0.25)").unwrap();
         editor.transform_gizmos.apply_settings(&gizmo);
         editor.editor_camera_speed = 23.0;
+        editor.undo_history.set_limit(256);
         editor.render_options = super::EditorRenderOptions { wireframe: true, colliders: true, overlay: false, gizmos: false };
         editor.export_target = super::project_export::ExportTarget::Windows;
         editor.file_explorer_widget.as_ref().unwrap().get_component_mut::<EguiWidget>().unwrap().set_asset_filter(super::AssetFilter::Scripts);
@@ -3175,6 +3589,7 @@ mod tests {
         reopened.initialize_editor_options();
         assert_eq!(reopened.transform_gizmos.settings(), gizmo);
         assert_eq!(reopened.editor_camera_speed, 23.0);
+        assert_eq!(reopened.undo_history.limit, 256);
         assert_eq!(reopened.export_target, super::project_export::ExportTarget::Windows);
         assert_eq!(reopened.file_explorer_widget.as_ref().unwrap().get_component::<EguiWidget>().unwrap().asset_filter(), super::AssetFilter::Scripts);
         assert!(reopened.console_widget.as_ref().unwrap().get_component::<EguiWidget>().unwrap().console_collapsed());
