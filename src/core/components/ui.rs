@@ -1209,14 +1209,38 @@ fn draw_object_contents(
                 }
                 DockPanelKind::Bottom => {
                     if let Some((console, remaining)) = children.split_first()
-                        && let Some((collapsed, lines)) =
-                            console.get_component::<EguiWidget>().and_then(|widget| {
-                                if let EguiWidgetKind::Console { lines, .. } = widget.kind() {
-                                    Some((widget.console_collapsed, lines.clone()))
-                                } else {
-                                    None
-                                }
-                            })
+                        && let Some((collapsed, lines, performance)) =
+                        console.get_component::<EguiWidget>().and_then(|widget| {
+                            if let EguiWidgetKind::Console {
+                                lines,
+                                fps,
+                                min_fps,
+                                max_fps,
+                                average_fps,
+                                frame_time_ms,
+                                min_frame_time_ms,
+                                max_frame_time_ms,
+                                average_frame_time_ms,
+                            } = widget.kind()
+                            {
+                                Some((
+                                    widget.console_collapsed,
+                                    lines.clone(),
+                                    ConsolePerformance {
+                                        fps: *fps,
+                                        min_fps: *min_fps,
+                                        max_fps: *max_fps,
+                                        average_fps: *average_fps,
+                                        frame_time_ms: *frame_time_ms,
+                                        min_frame_time_ms: *min_frame_time_ms,
+                                        max_frame_time_ms: *max_frame_time_ms,
+                                        average_frame_time_ms: *average_frame_time_ms,
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        })
                     {
                         let panel_id = egui::IdSalt::new((object.identity(), collapsed));
                         let mut panel = egui::Panel::bottom(panel_id)
@@ -1273,6 +1297,13 @@ fn draw_object_contents(
                                                 egui::Color32::LIGHT_BLUE,
                                                 format!("Info: {info}"),
                                             );
+                                            if collapsed {
+                                                ui.separator();
+                                                ui.strong(format!(
+                                                    "{:.1} FPS ({:.2} ms)",
+                                                    performance.fps, performance.frame_time_ms,
+                                                ));
+                                            }
                                         },
                                     );
                                 });
