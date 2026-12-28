@@ -26,6 +26,10 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3<f32>(0.299, 0.587, 0.114));
 }
 
+fn edge_value(color: vec4<f32>, use_alpha: bool) -> f32 {
+    return select(luminance(color.rgb), color.a, use_alpha);
+}
+
 @fragment
 fn fs_main(in: FullscreenOutput) -> @location(0) vec4<f32> {
     let inverse_size = 1.0 / vec2<f32>(textureDimensions(frame));
@@ -35,11 +39,16 @@ fn fs_main(in: FullscreenOutput) -> @location(0) vec4<f32> {
     let southeast = textureSample(frame, frame_sampler, in.uv + vec2<f32>(1.0, 1.0) * inverse_size);
     let center = textureSample(frame, frame_sampler, in.uv);
 
-    let luma_northwest = luminance(northwest.rgb);
-    let luma_northeast = luminance(northeast.rgb);
-    let luma_southwest = luminance(southwest.rgb);
-    let luma_southeast = luminance(southeast.rgb);
-    let luma_center = luminance(center.rgb);
+    // On a transparency edge, follow alpha. Otherwise follow brightness as before.
+    let alpha_min = min(center.a, min(min(northwest.a, northeast.a), min(southwest.a, southeast.a)));
+    let alpha_max = max(center.a, max(max(northwest.a, northeast.a), max(southwest.a, southeast.a)));
+    let use_alpha = alpha_max - alpha_min > 0.01;
+
+    let luma_northwest = edge_value(northwest, use_alpha);
+    let luma_northeast = edge_value(northeast, use_alpha);
+    let luma_southwest = edge_value(southwest, use_alpha);
+    let luma_southeast = edge_value(southeast, use_alpha);
+    let luma_center = edge_value(center, use_alpha);
     let luma_min = min(
         luma_center,
         min(min(luma_northwest, luma_northeast), min(luma_southwest, luma_southeast)),
@@ -68,7 +77,6 @@ fn fs_main(in: FullscreenOutput) -> @location(0) vec4<f32> {
         textureSample(frame, frame_sampler, in.uv + direction * -0.5)
         + textureSample(frame, frame_sampler, in.uv + direction * 0.5)
     );
-    let luma_sample_b = luminance(sample_b.rgb);
-    let result = select(sample_b, sample_a, luma_sample_b < luma_min || luma_sample_b > luma_max);
-    return vec4<f32>(result.rgb, center.a);
+    let luma_sample_b = edge_value(sample_b, use_alpha);
+    return select(sample_b, sample_a, luma_sample_b < luma_min || luma_sample_b > luma_max);
 }

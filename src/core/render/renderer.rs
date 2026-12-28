@@ -262,6 +262,7 @@ struct ViewportFrame {
     draw_items: Range<usize>,
     collider_draw_items: Range<usize>,
     sprite_draws: Range<usize>,
+    transparent: bool,
 }
 
 struct ViewportRenderTargets {
@@ -2072,6 +2073,11 @@ impl Renderer {
                     .view
             };
             {
+                let clear = if viewport.transparent {
+                    wgpu::Color::TRANSPARENT
+                } else {
+                    self.clear_color
+                };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Viewport Background Pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2079,7 +2085,7 @@ impl Renderer {
                         resolve_target,
                         depth_slice: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(self.clear_color),
+                            load: wgpu::LoadOp::Clear(clear),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -2088,18 +2094,13 @@ impl Renderer {
                     timestamp_writes: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.background_pipeline);
-                pass.set_viewport(
-                    render_x as f32,
-                    render_y as f32,
-                    width as f32,
-                    height as f32,
-                    0.0,
-                    1.0,
-                );
-                pass.set_scissor_rect(render_x, render_y, width, height);
-                pass.set_bind_group(0, &bindings.background_bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                if !viewport.transparent {
+                    pass.set_pipeline(&self.background_pipeline);
+                    pass.set_viewport(render_x as f32, render_y as f32, width as f32, height as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(render_x, render_y, width, height);
+                    pass.set_bind_group(0, &bindings.background_bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
             }
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2764,7 +2765,11 @@ fn blend_state(mode: BlendMode) -> Option<wgpu::BlendState> {
                 dst_factor: wgpu::BlendFactor::Zero,
                 operation: wgpu::BlendOperation::Add,
             },
-            alpha: wgpu::BlendComponent::OVER,
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
         }),
     }
 }
@@ -3254,6 +3259,9 @@ fn find_viewports_in_rect(
                         draw_items: 0..0,
                         collider_draw_items: 0..0,
                         sprite_draws: 0..0,
+                        transparent: object
+                            .get_component::<Viewport>()
+                            .is_some_and(|viewport| viewport.transparent()),
                     });
                 }
             }

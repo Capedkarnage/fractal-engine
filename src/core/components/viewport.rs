@@ -9,6 +9,8 @@ pub struct Viewport {
     target: Option<ObjectReference>,
     #[serde(default)]
     version: u8,
+    #[serde(default)]
+    transparent: bool,
 }
 
 impl Default for Viewport {
@@ -22,6 +24,7 @@ impl Viewport {
         Self {
             target: None,
             version: 1,
+            transparent: false,
         }
     }
 
@@ -38,6 +41,14 @@ impl Viewport {
     pub fn set_target(&mut self, target: Option<ObjectReference>) {
         self.target = target;
         self.version = 1;
+    }
+
+    pub fn transparent(&self) -> bool {
+        self.transparent
+    }
+
+    pub fn set_transparent(&mut self, transparent: bool) {
+        self.transparent = transparent;
     }
 
     pub(crate) fn migrate_legacy_target(&mut self, target: Option<ObjectReference>) {
@@ -59,10 +70,10 @@ impl Component for Viewport {
     }
 
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
-        vec![ComponentField::viewport_target(
-            "Display target",
-            &mut self.target,
-        )]
+        vec![
+            ComponentField::viewport_target("Display target", &mut self.target),
+            ComponentField::boolean("Transparent", &mut self.transparent),
+        ]
     }
 }
 
