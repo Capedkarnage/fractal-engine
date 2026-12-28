@@ -10,6 +10,8 @@ use std::{
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
+use crate::core::scene::Scene;
+
 #[derive(Debug, Default)]
 pub(super) struct ScriptTools {
     create: Option<Creation>,
@@ -22,6 +24,7 @@ pub(super) struct ScriptTools {
 enum Creation {
     Script,
     Folder,
+    Scene,
 }
 
 pub(super) type ScriptToolsHandle = Rc<RefCell<ScriptTools>>;
@@ -41,6 +44,7 @@ pub(super) fn creation_menu(ui: &mut Ui, tools: &ScriptToolsHandle, directory: &
     for (label, kind, default_name) in [
         ("New Rust Script", Creation::Script, "NewComponent.rs"),
         ("New Folder", Creation::Folder, "New Folder"),
+        ("New Scene", Creation::Scene, "New Scene"),
     ] {
         if ui.button(label).clicked() {
             let mut tools = tools.borrow_mut();
@@ -66,6 +70,7 @@ pub(super) fn draw(ui: &mut Ui, tools: &ScriptToolsHandle) {
         Window::new(match kind {
             Creation::Script => "Create Rust Script",
             Creation::Folder => "Create Folder",
+            Creation::Scene => "Create Scene",
         })
         .id(ui.make_persistent_id(("create_asset", &directory)))
         .open(&mut create_open)
@@ -95,6 +100,7 @@ pub(super) fn draw(ui: &mut Ui, tools: &ScriptToolsHandle) {
         match tools.create {
             Some(Creation::Script) => create_script(&mut tools, &directory),
             Some(Creation::Folder) => create_folder(&mut tools, &directory),
+            Some(Creation::Scene) => create_scene(&mut tools, &directory),
             None => {}
         }
     }
@@ -156,6 +162,39 @@ fn create_folder(tools: &mut ScriptTools, directory: &Path) {
         }
         Err(error) => {
             tools.status = format!("Could not create folder '{}': {error}", path.display());
+        }
+    }
+}
+
+fn create_scene(tools: &mut ScriptTools, directory: &Path) {
+    let raw_name = match normalize_asset_name(&tools.new_file_name) {
+        Ok(name) => name,
+        Err(error) => {
+            tools.status = error;
+            return;
+        }
+    };
+    let stem = raw_name.strip_suffix(".fscn").unwrap_or(&raw_name);
+    let path = Path::new("res")
+        .join(directory)
+        .join(format!("{stem}.fscn"));
+
+    let scene = Scene::new();
+    let contents = match ron::ser::to_string_pretty(&scene, ron::ser::PrettyConfig::default()) {
+        Ok(contents) => contents,
+        Err(error) => {
+            tools.status = format!("Could not serialize scene '{}': {error}", path.display());
+            return;
+        }
+    };
+
+    match fs::write(&path, contents) {
+        Ok(()) => {
+            tools.create = None;
+            tools.status = format!("Created scene '{}'.", path.display());
+        }
+        Err(error) => {
+            tools.status = format!("Could not create scene '{}': {error}", path.display());
         }
     }
 }

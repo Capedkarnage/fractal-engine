@@ -292,6 +292,10 @@ pub struct EguiWidget {
     #[serde(skip)]
     asset_filter: AssetFilter,
     #[serde(skip)]
+    pending_asset_rename: Option<(PathBuf, String)>,
+    #[serde(skip)]
+    asset_rename_error: Option<String>,
+    #[serde(skip)]
     pending_asset_refresh: bool,
     #[serde(skip)]
     console_collapsed: bool,
@@ -706,6 +710,8 @@ impl EguiWidget {
             asset_delete_status: String::new(),
             asset_filter: AssetFilter::default(),
             pending_asset_refresh: false,
+            pending_asset_rename: None,
+            asset_rename_error: None,
             console_collapsed: false,
             script_tools: Rc::new(RefCell::new(script_tools::ScriptTools::default())),
         }
@@ -2086,6 +2092,85 @@ fn draw_asset_delete_dialog(ui: &mut Ui, widget: &mut EguiWidget) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_asset_rename_dialog(ui: &mut Ui, widget: &mut EguiWidget) {
+    let Some((target_path, mut new_name)) = widget.pending_asset_rename.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut confirm = false;
+    let mut cancel = false;
+
+    egui::Window::new("Rename Asset")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.label(format!("Target: {}", target_path.display()));
+            let response = ui.text_edit_singleline(&mut new_name);
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirm = true;
+            }
+            if let Some(error) = &widget.asset_rename_error {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Rename").clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if confirm {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+            widget.asset_rename_error = Some("Enter a valid name without path separators.".into());
+            widget.pending_asset_rename = Some((target_path, new_name));
+            return;
+        }
+
+        let Some(parent) = target_path.parent() else {
+            widget.asset_rename_error = Some("Cannot determine parent directory.".into());
+            widget.pending_asset_rename = Some((target_path, new_name));
+            return;
+        };
+
+        let destination = parent.join(trimmed);
+        if destination == target_path {
+            widget.pending_asset_rename = None;
+            widget.asset_rename_error = None;
+            return;
+        }
+        if destination.exists() {
+            widget.asset_rename_error = Some("An item with that name already exists.".into());
+            widget.pending_asset_rename = Some((target_path, new_name));
+            return;
+        }
+
+        match std::fs::rename(&target_path, &destination) {
+            Ok(()) => {
+                widget.asset_delete_status = format!("Renamed to '{trimmed}'.");
+                widget.asset_selection.retain(|path| Path::new("res").join(path).exists());
+                widget.pending_asset_refresh = true;
+                widget.pending_asset_rename = None;
+                widget.asset_rename_error = None;
+            }
+            Err(error) => {
+                widget.asset_rename_error = Some(format!("Rename failed: {error}"));
+                widget.pending_asset_rename = Some((target_path, new_name));
+            }
+        }
+    } else if !open || cancel {
+        widget.pending_asset_rename = None;
+        widget.asset_rename_error = None;
+    } else {
+        widget.pending_asset_rename = Some((target_path, new_name));
+    }
+}
+
 fn draw_file_explorer(ui: &mut Ui, object: &Object) {
     let Some(mut widget) = object.get_component_mut::<EguiWidget>() else {
         return;
@@ -2109,6 +2194,7 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
         let mut pending_main_scene = None;
         let mut pending_open_scene = None;
         let mut pending_delete = None;
+        let mut request_asset_rename: Option<(PathBuf, String)> = None;
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!directory.as_os_str().is_empty(), egui::Button::new("Up"))
@@ -2184,7 +2270,7 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                             let relative = directory.join(&name);
                             let name = name.to_string_lossy();
                             if !is_file {
-                                let response = ui.selectable_label(widget.asset_selection.contains(&relative), format!("[DIR] {name}"));
+                                let response = ui.selectable_label(widget.asset_selection.contains(&relative), format!("{name}/"));
                                 if response.clicked() {
                                     select_asset(&mut widget, &relative, &visible, ui.input(|input| input.modifiers));
                                     widget.asset_browser_focused = true;
@@ -2199,6 +2285,10 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                                     navigate_to = Some(relative.clone());
                                 }
                                 response.context_menu(|ui| {
+                                    if ui.button("Rename").clicked() {
+                                        request_asset_rename = Some((path.clone(), name.to_string()));
+                                        ui.close();
+                                    }
                                     script_tools::creation_menu(
                                         ui,
                                         &script_tools_handle,
@@ -2239,6 +2329,10 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                                 }
                             }
                             response.context_menu(|ui| {
+                                if ui.button("Rename").clicked() {
+                                    request_asset_rename = Some((path.clone(), name.to_string()));
+                                    ui.close();
+                                }
                                 script_tools::creation_menu(ui, &script_tools_handle, &directory);
                                 ui.separator();
                                 if scene {
@@ -2307,7 +2401,12 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
             widget.asset_selection_anchor = None;
         }
         if let Some(permanent) = pending_delete { widget.request_asset_delete(permanent); }
+        if let Some((target_path, current_name)) = request_asset_rename {
+            widget.pending_asset_rename = Some((target_path, current_name));
+            widget.asset_rename_error = None;
+        }
         draw_asset_delete_dialog(ui, &mut widget);
+        draw_asset_rename_dialog(ui, &mut widget);
         widget.pending_mesh_asset = pending_mesh_asset;
         widget.pending_prefab_asset = pending_prefab_asset;
         widget.pending_main_scene = pending_main_scene;
