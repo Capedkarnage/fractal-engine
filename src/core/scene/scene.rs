@@ -383,7 +383,14 @@ pub struct ObjectReference {
 impl ObjectReference {
     pub fn from_object(object: &Object) -> Self {
         let id = object.inner.borrow().id.clone();
-        let mut prefab_scope = object.inner.borrow().local_scopes.iter().rev().cloned().collect::<Vec<_>>();
+        let mut prefab_scope = object
+            .inner
+            .borrow()
+            .local_scopes
+            .iter()
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>();
         let mut ancestor = object.parent();
         while let Some(parent) = ancestor {
             let inner = parent.inner.borrow();
@@ -625,9 +632,10 @@ impl Object {
 
     pub fn resolved_prefab_path(&self) -> Option<PathBuf> {
         let inner = self.inner.borrow();
-        inner.prefab_path.as_ref().map(|path| {
-            resolve_scene_path(inner.scene_source_path.as_deref(), path)
-        })
+        inner
+            .prefab_path
+            .as_ref()
+            .map(|path| resolve_scene_path(inner.scene_source_path.as_deref(), path))
     }
 
     fn set_prefab_path(&self, path: String) {
@@ -1078,7 +1086,10 @@ impl Scene {
 
     /// Replaces a loaded, empty scene-instance wrapper with its local roots.
     pub fn make_prefab_local(&mut self, instance: &Object) -> Result<Vec<Object>, String> {
-        if !self.descendants().any(|object| object.is_same_object(instance)) {
+        if !self
+            .descendants()
+            .any(|object| object.is_same_object(instance))
+        {
             return Err("Scene instance is not in this scene".to_owned());
         }
 
@@ -1106,7 +1117,9 @@ impl Scene {
                 return Err("Scene instance is not loaded".to_owned());
             }
             if !inner.components.is_empty() {
-                return Err("Remove components from the scene instance before making it local".to_owned());
+                return Err(
+                    "Remove components from the scene instance before making it local".to_owned(),
+                );
             }
             let mut scopes = inner.local_scopes.clone();
             scopes.push(inner.id.clone());
@@ -1114,11 +1127,18 @@ impl Scene {
         };
         let parent = instance.parent();
         let position = if let Some(parent) = &parent {
-            parent.inner.borrow().children.iter()
+            parent
+                .inner
+                .borrow()
+                .children
+                .iter()
                 .position(|child| child.is_same_object(instance))
         } else {
-            self.children.iter().position(|child| child.is_same_object(instance))
-        }.ok_or("Scene instance is not attached")?;
+            self.children
+                .iter()
+                .position(|child| child.is_same_object(instance))
+        }
+        .ok_or("Scene instance is not attached")?;
         for child in &children {
             let mut inner = child.inner.borrow_mut();
             let mut inherited = scopes.clone();
@@ -1129,11 +1149,18 @@ impl Scene {
         instance.inner.borrow_mut().children.clear();
         instance.inner.borrow_mut().parent = None;
         if let Some(parent) = parent {
-            parent.inner.borrow_mut().children.splice(position..=position, children.clone());
+            parent
+                .inner
+                .borrow_mut()
+                .children
+                .splice(position..=position, children.clone());
         } else {
             self.children.splice(position..=position, children.clone());
             let mut roots = self.roots.borrow_mut();
-            roots.retain(|root| root.upgrade().is_some_and(|root| !root.is_same_object(instance)));
+            roots.retain(|root| {
+                root.upgrade()
+                    .is_some_and(|root| !root.is_same_object(instance))
+            });
             roots.extend(children.iter().map(Object::downgrade));
         }
         Ok(children)
@@ -1381,8 +1408,15 @@ impl Scene {
         Ok(())
     }
 
-    pub fn save_object(&self, object: &Object, path: impl AsRef<Path>) -> Result<(), anyhow::Error> {
-        if !self.descendants().any(|candidate| candidate.is_same_object(object)) {
+    pub fn save_object(
+        &self,
+        object: &Object,
+        path: impl AsRef<Path>,
+    ) -> Result<(), anyhow::Error> {
+        if !self
+            .descendants()
+            .any(|candidate| candidate.is_same_object(object))
+        {
             anyhow::bail!("Object does not belong to this scene");
         }
         let path = path.as_ref();
@@ -1489,7 +1523,9 @@ impl Scene {
         struct FilteredScene<'a>(&'a [Object], HashSet<usize>);
         impl Serialize for FilteredScene<'_> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let children = self.0.iter()
+                let children = self
+                    .0
+                    .iter()
                     .filter(|object| !self.1.contains(&object.identity()))
                     .collect::<Vec<_>>();
                 let mut state = serializer.serialize_struct("SceneData", 1)?;
@@ -1943,7 +1979,12 @@ impl Serialize for Object {
             inner
                 .prefab_baseline
                 .keys()
-                .filter(|kind| !inner.components.iter().any(|c| c.component_type() == **kind))
+                .filter(|kind| {
+                    !inner
+                        .components
+                        .iter()
+                        .any(|c| c.component_type() == **kind)
+                })
                 .map(|kind| kind.name().to_owned())
                 .collect()
         } else {
@@ -1952,15 +1993,20 @@ impl Serialize for Object {
         let overrides = PrefabOverrides {
             removed,
             // Only an instance made local needs its old root ID saved.
-            root_id: inner.prefab_path.is_none().then(|| inner.prefab_root_id.clone()).flatten(),
+            root_id: inner
+                .prefab_path
+                .is_none()
+                .then(|| inner.prefab_root_id.clone())
+                .flatten(),
         };
         let mut components: Vec<&dyn Component> = inner
             .components
             .iter()
             .filter(|c| {
-                inner.prefab_baseline.get(&c.component_type()).is_none_or(|original| {
-                    ron::ser::to_string(c).ok().as_ref() != Some(original)
-                })
+                inner
+                    .prefab_baseline
+                    .get(&c.component_type())
+                    .is_none_or(|original| ron::ser::to_string(c).ok().as_ref() != Some(original))
             })
             .map(|c| c.as_ref())
             .collect();
@@ -1986,8 +2032,12 @@ struct PrefabOverrides {
 
 #[typetag::serde(name = "engine.prefab_overrides")]
 impl Component for PrefabOverrides {
-    fn as_any(&self) -> &dyn Any { self }
-    fn as_any_mut(&mut self) -> &mut dyn Any { self }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 fn absorb_prefab_root(instance: &Object, root: Object) -> Result<Vec<Object>, anyhow::Error> {
@@ -2008,7 +2058,9 @@ fn absorb_prefab_root(instance: &Object, root: Object) -> Result<Vec<Object>, an
     inner.prefab_root_id = Some(root_id);
     for component in components {
         let kind = component.component_type();
-        inner.prefab_baseline.insert(kind, ron::ser::to_string(&component)?);
+        inner
+            .prefab_baseline
+            .insert(kind, ron::ser::to_string(&component)?);
         let overridden = inner.components.iter().any(|c| c.component_type() == kind);
         if !overridden && !inner.removed_components.contains(kind.name()) {
             inner.components.push(component);
@@ -2203,7 +2255,6 @@ mod tests {
             for root in data.children {
                 append_object_data(instance, root);
             }
-
         }
 
         let first_owner = first.find_recursive("Owner").unwrap();
@@ -2244,8 +2295,13 @@ mod tests {
         let first_ref = ObjectReference::from_object(&first);
         let second_ref = ObjectReference::from_object(&second);
         assert_eq!(scene.make_prefab_local(&instance).unwrap().len(), 2);
-        assert_eq!(parent.children().map(|child| child.name()).collect::<Vec<_>>(),
-            ["Before", "First", "Second", "After"]);
+        assert_eq!(
+            parent
+                .children()
+                .map(|child| child.name())
+                .collect::<Vec<_>>(),
+            ["Before", "First", "Second", "After"]
+        );
         assert!(first_ref.resolve(&parent).unwrap().is_same_object(&first));
         assert!(second_ref.resolve(&first).unwrap().is_same_object(&second));
         let text = ron::ser::to_string(&scene).unwrap();
@@ -2258,7 +2314,9 @@ mod tests {
     #[test]
     fn saving_object_scene_preserves_subtree_without_mutating_scene() {
         let mut scene = Scene::new();
-        let original = std::env::temp_dir().join("fractal-source").join("original.fscn");
+        let original = std::env::temp_dir()
+            .join("fractal-source")
+            .join("original.fscn");
         scene.source_path = Some(original.clone());
         scene.source_is_local = true;
         let mut parent = scene.create_object("Parent");
@@ -2267,7 +2325,8 @@ mod tests {
         object.add_component(Marker(42));
         let linked = object.create_object("Linked");
         linked.set_prefab_path("prefabs/room.fscn".to_owned());
-        let path = std::env::temp_dir().join(format!("fractal-object-{}.fscn", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("fractal-object-{}.fscn", uuid::Uuid::new_v4()));
         scene.save_object(&object, &path).unwrap();
         let saved: Scene = ron::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let saved_link = saved.find_object("Linked").unwrap().prefab_path().unwrap();
@@ -2276,9 +2335,23 @@ mod tests {
             resolve_scene_path(Some(&original), "prefabs/room.fscn")
         );
         std::fs::remove_file(path).unwrap();
-        assert_eq!(saved.objects().map(|object| object.name()).collect::<Vec<_>>(), ["Exported"]);
+        assert_eq!(
+            saved
+                .objects()
+                .map(|object| object.name())
+                .collect::<Vec<_>>(),
+            ["Exported"]
+        );
         assert!(saved.find_object("Child").is_some());
-        assert_eq!(saved.find_object("Exported").unwrap().get_component::<Marker>().unwrap().0, 42);
+        assert_eq!(
+            saved
+                .find_object("Exported")
+                .unwrap()
+                .get_component::<Marker>()
+                .unwrap()
+                .0,
+            42
+        );
         assert!(scene.find_object("Parent").is_some());
         assert!(object.parent().unwrap().is_same_object(&parent));
     }
@@ -2305,13 +2378,33 @@ mod tests {
         let second_ref = ObjectReference::from_object(&second_target);
         let first_root = scene.make_prefab_local(&first).unwrap().remove(0);
         let second_root = scene.make_prefab_local(&second).unwrap().remove(0);
-        assert!(first_ref.resolve(&second_root).unwrap().is_same_object(&first_target));
-        assert!(second_ref.resolve(&first_root).unwrap().is_same_object(&second_target));
+        assert!(
+            first_ref
+                .resolve(&second_root)
+                .unwrap()
+                .is_same_object(&first_target)
+        );
+        assert!(
+            second_ref
+                .resolve(&first_root)
+                .unwrap()
+                .is_same_object(&second_target)
+        );
         let restored: Scene = ron::from_str(&ron::ser::to_string(&scene).unwrap()).unwrap();
         let roots = restored.objects().collect::<Vec<_>>();
         assert_eq!(roots.len(), 2);
-        assert!(first_ref.resolve(&roots[1]).unwrap().is_same_object(&roots[0].find_recursive("Target").unwrap()));
-        assert!(second_ref.resolve(&roots[0]).unwrap().is_same_object(&roots[1].find_recursive("Target").unwrap()));
+        assert!(
+            first_ref
+                .resolve(&roots[1])
+                .unwrap()
+                .is_same_object(&roots[0].find_recursive("Target").unwrap())
+        );
+        assert!(
+            second_ref
+                .resolve(&roots[0])
+                .unwrap()
+                .is_same_object(&roots[1].find_recursive("Target").unwrap())
+        );
     }
 
     #[test]

@@ -358,7 +358,8 @@ impl<G: Game> State<G> {
                 (self.fixed_accumulator.as_secs_f64() / fixed_delta.as_secs_f64()) as f32,
             );
         }
-        let result = self.renderer
+        let result = self
+            .renderer
             .render_with_egui(&self.scene, &self.egui_context, egui_output);
         self.physics_3d.clear_render_interpolation();
         result
@@ -429,7 +430,8 @@ impl<G: Game> State<G> {
                     path,
                     excluded_roots,
                 } => {
-                    let result = self.scene
+                    let result = self
+                        .scene
                         .save_excluding_roots(&path, &excluded_roots)
                         .map_err(|error| format!("{error:#}"));
                     if result.is_ok() {
@@ -439,7 +441,9 @@ impl<G: Game> State<G> {
                 }
                 EditorCommand::SaveObjectScene { path, object } => (
                     format!("Saved object scene '{}'", path.display()),
-                    self.scene.save_object(&object, &path).map_err(|error| format!("{error:#}")),
+                    self.scene
+                        .save_object(&object, &path)
+                        .map_err(|error| format!("{error:#}")),
                     false,
                 ),
                 EditorCommand::LoadScene {
@@ -484,17 +488,38 @@ impl<G: Game> State<G> {
                 | EditorCommand::RestoreSceneAtSource { .. }) => {
                     let (serialized, preserved_roots, source_path, source_is_local, message) =
                         match command {
-                            EditorCommand::RestoreScene { serialized, preserved_roots } => (
-                                serialized, preserved_roots, self.scene.source_path().map(PathBuf::from),
-                                self.scene.source_is_local(), "Scene restored",
+                            EditorCommand::RestoreScene {
+                                serialized,
+                                preserved_roots,
+                            } => (
+                                serialized,
+                                preserved_roots,
+                                self.scene.source_path().map(PathBuf::from),
+                                self.scene.source_is_local(),
+                                "Scene restored",
                             ),
-                            EditorCommand::UndoScene { serialized, preserved_roots } => (
-                                serialized, preserved_roots, self.scene.source_path().map(PathBuf::from),
-                                self.scene.source_is_local(), "Scene edit undone",
+                            EditorCommand::UndoScene {
+                                serialized,
+                                preserved_roots,
+                            } => (
+                                serialized,
+                                preserved_roots,
+                                self.scene.source_path().map(PathBuf::from),
+                                self.scene.source_is_local(),
+                                "Scene edit undone",
                             ),
                             EditorCommand::RestoreSceneAtSource {
-                                serialized, preserved_roots, source_path, source_is_local,
-                            } => (serialized, preserved_roots, source_path, source_is_local, "Previous scene restored"),
+                                serialized,
+                                preserved_roots,
+                                source_path,
+                                source_is_local,
+                            } => (
+                                serialized,
+                                preserved_roots,
+                                source_path,
+                                source_is_local,
+                                "Previous scene restored",
+                            ),
                             _ => unreachable!(),
                         };
                     #[cfg(not(target_arch = "wasm32"))]
@@ -624,7 +649,9 @@ impl<G: Game> State<G> {
                     ("Prefab instantiated".to_string(), result, true)
                 }
                 EditorCommand::MakePrefabLocal { instance } => {
-                    let result = self.scene.make_prefab_local(&instance)
+                    let result = self
+                        .scene
+                        .make_prefab_local(&instance)
                         .map(|objects| {
                             if let Some(first) = objects.first() {
                                 self.game.editor_object_created(first);
@@ -1036,7 +1063,10 @@ impl<G: Game> ApplicationHandler<EngineEvent<G>> for App<G> {
                 matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(key) if state.input.is_key_pressed(key))
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(KeyCode::F5 | KeyCode::F8))
+                matches!(
+                    event.physical_key,
+                    winit::keyboard::PhysicalKey::Code(KeyCode::F5 | KeyCode::F8)
+                )
             }
             _ => false,
         };

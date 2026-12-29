@@ -2096,7 +2096,14 @@ impl Renderer {
                 });
                 if !viewport.transparent {
                     pass.set_pipeline(&self.background_pipeline);
-                    pass.set_viewport(render_x as f32, render_y as f32, width as f32, height as f32, 0.0, 1.0);
+                    pass.set_viewport(
+                        render_x as f32,
+                        render_y as f32,
+                        width as f32,
+                        height as f32,
+                        0.0,
+                        1.0,
+                    );
                     pass.set_scissor_rect(render_x, render_y, width, height);
                     pass.set_bind_group(0, &bindings.background_bind_group, &[]);
                     pass.draw(0..3, 0..1);
@@ -3013,21 +3020,40 @@ pub fn editor_gizmo_transforms(
 ) -> Option<(Matrix4<f32>, Matrix3<f32>, Matrix3<f32>)> {
     fn hierarchy(object: &Object, is_2d: bool, include_object: bool) -> ChunkAwareTransform {
         let mut objects = Vec::new();
-        let mut current = if include_object { Some(object.clone_handle()) } else { object.parent() };
+        let mut current = if include_object {
+            Some(object.clone_handle())
+        } else {
+            object.parent()
+        };
         while let Some(object) = current {
             current = object.parent();
             objects.push(object);
         }
-        objects.into_iter().rev().fold(ChunkAwareTransform::identity(), |parent, object| {
-            if is_2d { world_transform_2d(parent, &object) } else { world_transform_3d(parent, &object) }
-        })
+        objects
+            .into_iter()
+            .rev()
+            .fold(ChunkAwareTransform::identity(), |parent, object| {
+                if is_2d {
+                    world_transform_2d(parent, &object)
+                } else {
+                    world_transform_3d(parent, &object)
+                }
+            })
     }
 
     let parent = hierarchy(object, is_2d, false);
-    let world = if is_2d { world_transform_2d(parent, object) } else { world_transform_3d(parent, object) };
+    let world = if is_2d {
+        world_transform_2d(parent, object)
+    } else {
+        world_transform_3d(parent, object)
+    };
     let camera = hierarchy(camera, false, true);
     camera.linear.invert()?;
-    Some((world.matrix_relative_to(camera.position), parent.linear, camera.linear))
+    Some((
+        world.matrix_relative_to(camera.position),
+        parent.linear,
+        camera.linear,
+    ))
 }
 
 fn viewport_pixels(width: u32, height: u32) -> Option<[u32; 4]> {
@@ -3123,7 +3149,8 @@ fn find_viewports_in_rect(
                     } else {
                         let (camera_transform, projection) = match camera.mode() {
                             CameraMode::ThreeD => {
-                                let aspect_ratio = pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
+                                let aspect_ratio =
+                                    pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
                                 (
                                     world_transform,
                                     cgmath::perspective(
@@ -3135,7 +3162,8 @@ fn find_viewports_in_rect(
                                 )
                             }
                             CameraMode::TwoD => {
-                                let aspect_ratio = pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
+                                let aspect_ratio =
+                                    pixel_viewport[2] as f32 / pixel_viewport[3] as f32;
                                 let half_height = camera.orthographic_size() * 0.5;
                                 (
                                     world_transform_2d,
@@ -4065,11 +4093,16 @@ fn create_gizmo_models(
             [0.0, -head_radius, -shaft_len],
         ]);
         indices.extend_from_slice(&[
-            base, base + 1,
-            base + 1, base + 2,
-            base + 1, base + 3,
-            base + 1, base + 4,
-            base + 1, base + 5,
+            base,
+            base + 1,
+            base + 1,
+            base + 2,
+            base + 1,
+            base + 3,
+            base + 1,
+            base + 4,
+            base + 1,
+            base + 5,
         ]);
     };
 
@@ -4081,10 +4114,7 @@ fn create_gizmo_models(
         [-1.0, 1.0, -1.0],
         [0.0, 0.0, 0.0],
     ];
-    let mut persp_indices = vec![
-        0, 1, 1, 2, 2, 3, 3, 0,
-        4, 0, 4, 1, 4, 2, 4, 3,
-    ];
+    let mut persp_indices = vec![0, 1, 1, 2, 2, 3, 3, 0, 4, 0, 4, 1, 4, 2, 4, 3];
     push_neg_z_arrow(&mut persp_positions, &mut persp_indices, 0.75, 0.18, 0.08);
     let perspective = line_model(device, queue, layout, &persp_positions, &persp_indices)?;
 
@@ -4783,7 +4813,10 @@ mod tests {
         physics.step(&scene, std::time::Duration::from_millis(100));
         physics.apply_render_interpolation(0.5);
         let viewports = find_viewports(&scene, 800, 600).unwrap();
-        let position = viewports[0].camera.position.relative_to(ChunkPosition3D::origin(0.0));
+        let position = viewports[0]
+            .camera
+            .position
+            .relative_to(ChunkPosition3D::origin(0.0));
         assert!((position.x - 0.1).abs() < 0.001);
         assert!((player.get_component::<Transform3D>().unwrap().position().x - 0.2).abs() < 0.001);
         physics.clear_render_interpolation();

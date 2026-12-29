@@ -11,8 +11,8 @@ use std::{
 use crate::core::scene::Scene;
 use crate::core::scene::{Component, ComponentField, Object};
 
-pub(crate) mod component_properties;
 mod asset_deletion;
+pub(crate) mod component_properties;
 mod script_tools;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,17 +612,22 @@ impl EguiWidget {
     }
 
     pub fn has_pending_rename(&self, scene: &Scene) -> bool {
-        let pending = self.pending_rename.as_ref()
+        let pending = self
+            .pending_rename
+            .as_ref()
             .map(|(identity, name)| (*identity, name.as_str()))
             .or_else(|| {
                 if self.rename_edit_dirty {
-                    self.rename_edit_identity.map(|identity| (identity, self.rename_edit_value.as_str()))
+                    self.rename_edit_identity
+                        .map(|identity| (identity, self.rename_edit_value.as_str()))
                 } else {
                     None
                 }
             });
         pending.is_some_and(|(identity, name)| {
-            scene.find_object_by_identity(identity).is_some_and(|object| object.name() != name)
+            scene
+                .find_object_by_identity(identity)
+                .is_some_and(|object| object.name() != name)
         })
     }
 
@@ -1210,37 +1215,37 @@ fn draw_object_contents(
                 DockPanelKind::Bottom => {
                     if let Some((console, remaining)) = children.split_first()
                         && let Some((collapsed, lines, performance)) =
-                        console.get_component::<EguiWidget>().and_then(|widget| {
-                            if let EguiWidgetKind::Console {
-                                lines,
-                                fps,
-                                min_fps,
-                                max_fps,
-                                average_fps,
-                                frame_time_ms,
-                                min_frame_time_ms,
-                                max_frame_time_ms,
-                                average_frame_time_ms,
-                            } = widget.kind()
-                            {
-                                Some((
-                                    widget.console_collapsed,
-                                    lines.clone(),
-                                    ConsolePerformance {
-                                        fps: *fps,
-                                        min_fps: *min_fps,
-                                        max_fps: *max_fps,
-                                        average_fps: *average_fps,
-                                        frame_time_ms: *frame_time_ms,
-                                        min_frame_time_ms: *min_frame_time_ms,
-                                        max_frame_time_ms: *max_frame_time_ms,
-                                        average_frame_time_ms: *average_frame_time_ms,
-                                    },
-                                ))
-                            } else {
-                                None
-                            }
-                        })
+                            console.get_component::<EguiWidget>().and_then(|widget| {
+                                if let EguiWidgetKind::Console {
+                                    lines,
+                                    fps,
+                                    min_fps,
+                                    max_fps,
+                                    average_fps,
+                                    frame_time_ms,
+                                    min_frame_time_ms,
+                                    max_frame_time_ms,
+                                    average_frame_time_ms,
+                                } = widget.kind()
+                                {
+                                    Some((
+                                        widget.console_collapsed,
+                                        lines.clone(),
+                                        ConsolePerformance {
+                                            fps: *fps,
+                                            min_fps: *min_fps,
+                                            max_fps: *max_fps,
+                                            average_fps: *average_fps,
+                                            frame_time_ms: *frame_time_ms,
+                                            min_frame_time_ms: *min_frame_time_ms,
+                                            max_frame_time_ms: *max_frame_time_ms,
+                                            average_frame_time_ms: *average_frame_time_ms,
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
                     {
                         let panel_id = egui::IdSalt::new((object.identity(), collapsed));
                         let mut panel = egui::Panel::bottom(panel_id)
@@ -1553,14 +1558,24 @@ fn draw_toolbar(
         )
     });
 
-    let left_rect = egui::Rect::from_min_size(bar.min, egui::vec2((prev_left + 8.0).min(bar.width()), row_height));
+    let left_rect = egui::Rect::from_min_size(
+        bar.min,
+        egui::vec2((prev_left + 8.0).min(bar.width()), row_height),
+    );
     let mut left_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(left_id)
             .max_rect(left_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    draw_object(&mut left_ui, &children[0], scene, selected, tree_root, viewport_rect);
+    draw_object(
+        &mut left_ui,
+        &children[0],
+        scene,
+        selected,
+        tree_root,
+        viewport_rect,
+    );
     let measured_left = left_ui.min_rect().width().min(bar.width());
 
     let right_children = &children[2..];
@@ -1577,7 +1592,14 @@ fn draw_toolbar(
                 .max_rect(right_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        draw_children(&mut right_ui, right_children, scene, selected, tree_root, viewport_rect);
+        draw_children(
+            &mut right_ui,
+            right_children,
+            scene,
+            selected,
+            tree_root,
+            viewport_rect,
+        );
         measured_right = right_ui.min_rect().width().min(bar.width());
     }
 
@@ -1596,7 +1618,14 @@ fn draw_toolbar(
             .max_rect(mid_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    draw_object(&mut mid_ui, &children[1], scene, selected, tree_root, viewport_rect);
+    draw_object(
+        &mut mid_ui,
+        &children[1],
+        scene,
+        selected,
+        tree_root,
+        viewport_rect,
+    );
     let measured_mid = mid_ui.min_rect().width().min(bar.width());
 
     ui.allocate_rect(
@@ -1637,11 +1666,13 @@ fn draw_scene_tree(
     let mut pending_open_linked = None;
     let (excluded_root_names, title, can_go_back) = tree_widget
         .get_component::<EguiWidget>()
-        .map(|widget| (
-            widget.excluded_root_names.clone(),
-            widget.scene_tree_title.clone(),
-            widget.scene_tree_can_go_back,
-        ))
+        .map(|widget| {
+            (
+                widget.excluded_root_names.clone(),
+                widget.scene_tree_title.clone(),
+                widget.scene_tree_can_go_back,
+            )
+        })
         .unwrap_or_default();
     let tree_height = (ui.available_height() * 0.55).clamp(90.0, 420.0);
     egui::ScrollArea::vertical()
@@ -1651,16 +1682,21 @@ fn draw_scene_tree(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if can_go_back {
-                    go_back = ui.small_button("<").on_hover_text("Back to previous scene").clicked();
+                    go_back = ui
+                        .small_button("<")
+                        .on_hover_text("Back to previous scene")
+                        .clicked();
                 }
                 let heading = ui.heading(if title.is_empty() { "Scene" } else { &title });
                 if heading.dnd_hover_payload::<usize>().is_some()
-                    && let Some(source) = heading.dnd_release_payload::<usize>() {
+                    && let Some(source) = heading.dnd_release_payload::<usize>()
+                {
                     pending_reparent = Some((*source, None));
                 }
                 if tree_root.is_none() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        create_root_object = ui.small_button("+")
+                        create_root_object = ui
+                            .small_button("+")
                             .on_hover_text("Create empty root object")
                             .clicked();
                     });
@@ -1681,11 +1717,14 @@ fn draw_scene_tree(
                     &mut pending_open_linked,
                 );
             } else {
-                let roots: Vec<_> = scene.objects().filter(|root| {
-                    !excluded_root_names
-                        .iter()
-                        .any(|excluded_name| root.name() == *excluded_name)
-                }).collect();
+                let roots: Vec<_> = scene
+                    .objects()
+                    .filter(|root| {
+                        !excluded_root_names
+                            .iter()
+                            .any(|excluded_name| root.name() == *excluded_name)
+                    })
+                    .collect();
                 for (index, root) in roots.iter().enumerate() {
                     draw_tree_object(
                         ui,
@@ -1735,70 +1774,107 @@ fn draw_tree_object(
     pending_open_linked: &mut Option<String>,
 ) {
     let linked = object.prefab_path().is_some();
-    let row = ui
-        .horizontal(|ui| {
-            ui.add_space(depth as f32 * 14.0);
-            let selection = ui
-                .add(
-                    egui::Button::selectable(
-                        selected
-                            .as_ref()
-                            .is_some_and(|item| object.is_same_object(item)),
-                        egui::RichText::new(object.name()).color(if linked {
-                            egui::Color32::LIGHT_BLUE
-                        } else if selected.as_ref().is_some_and(|item| object.is_same_object(item)) {
-                            egui::Color32::WHITE
-                        } else {
-                            ui.visuals().text_color()
-                        }),
-                    )
-                    .sense(egui::Sense::click_and_drag()),
+    let row = ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * 14.0);
+        let selection = ui
+            .add(
+                egui::Button::selectable(
+                    selected
+                        .as_ref()
+                        .is_some_and(|item| object.is_same_object(item)),
+                    egui::RichText::new(object.name()).color(if linked {
+                        egui::Color32::LIGHT_BLUE
+                    } else if selected
+                        .as_ref()
+                        .is_some_and(|item| object.is_same_object(item))
+                    {
+                        egui::Color32::WHITE
+                    } else {
+                        ui.visuals().text_color()
+                    }),
                 )
-                .on_hover_text("Drag to reparent");
-            selection.dnd_set_drag_payload(object.identity());
-            if selection.dragged()
-                && let Some(position) = ui.ctx().pointer_interact_pos()
-            {
-                ui.ctx().layer_painter(egui::LayerId::new(
+                .sense(egui::Sense::click_and_drag()),
+            )
+            .on_hover_text("Drag to reparent");
+        selection.dnd_set_drag_payload(object.identity());
+        if selection.dragged()
+            && let Some(position) = ui.ctx().pointer_interact_pos()
+        {
+            ui.ctx()
+                .layer_painter(egui::LayerId::new(
                     egui::Order::Tooltip,
                     egui::Id::unique("scene_object_drag_preview"),
-                )).text(
+                ))
+                .text(
                     position + egui::vec2(16.0, 16.0),
                     egui::Align2::LEFT_TOP,
                     object.name(),
                     egui::TextStyle::Button.resolve(ui.style()),
                     ui.visuals().text_color(),
                 );
-            }
-            if !linked && selection.dnd_hover_payload::<usize>().is_some()
-                && let Some(source) = selection.dnd_release_payload::<usize>() {
-                *pending_reparent = Some((*source, Some(object.identity())));
-            }
-            if !linked && selection.dnd_hover_payload::<SceneAssetDrag>().is_some()
-                && let Some(asset) = selection.dnd_release_payload::<SceneAssetDrag>() {
-                *pending_scene_drop = Some((asset.0.clone(), object.identity()));
-            }
-            let add_child = ui.add_enabled(!linked, egui::Button::new("+").small()).on_hover_text("Create empty child");
-            (selection, add_child.clicked())
-        });
+        }
+        if !linked
+            && selection.dnd_hover_payload::<usize>().is_some()
+            && let Some(source) = selection.dnd_release_payload::<usize>()
+        {
+            *pending_reparent = Some((*source, Some(object.identity())));
+        }
+        if !linked
+            && selection.dnd_hover_payload::<SceneAssetDrag>().is_some()
+            && let Some(asset) = selection.dnd_release_payload::<SceneAssetDrag>()
+        {
+            *pending_scene_drop = Some((asset.0.clone(), object.identity()));
+        }
+        let add_child = ui
+            .add_enabled(!linked, egui::Button::new("+").small())
+            .on_hover_text("Create empty child");
+        (selection, add_child.clicked())
+    });
     let (selection, add_child) = row.inner;
     let stroke = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color);
     for (level, has_next) in continuation.iter().enumerate() {
         let x = row.response.rect.left() + level as f32 * 14.0 + 7.0;
         if level + 1 == depth {
-            ui.painter().line_segment([
-                egui::pos2(x, row.response.rect.top() - row.response.rect.height() * 0.5 - ui.spacing().item_spacing.y),
-                egui::pos2(x, if *has_next { row.response.rect.bottom() + ui.spacing().item_spacing.y * 0.5 } else { row.response.rect.center().y }),
-            ], stroke);
-            ui.painter().line_segment([
-                egui::pos2(x, row.response.rect.center().y),
-                egui::pos2(x + 7.0, row.response.rect.center().y),
-            ], stroke);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(
+                        x,
+                        row.response.rect.top()
+                            - row.response.rect.height() * 0.5
+                            - ui.spacing().item_spacing.y,
+                    ),
+                    egui::pos2(
+                        x,
+                        if *has_next {
+                            row.response.rect.bottom() + ui.spacing().item_spacing.y * 0.5
+                        } else {
+                            row.response.rect.center().y
+                        },
+                    ),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(x, row.response.rect.center().y),
+                    egui::pos2(x + 7.0, row.response.rect.center().y),
+                ],
+                stroke,
+            );
         } else if *has_next {
-            ui.painter().line_segment([
-                egui::pos2(x, row.response.rect.top() - ui.spacing().item_spacing.y * 0.5),
-                egui::pos2(x, row.response.rect.bottom() + ui.spacing().item_spacing.y * 0.5),
-            ], stroke);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(
+                        x,
+                        row.response.rect.top() - ui.spacing().item_spacing.y * 0.5,
+                    ),
+                    egui::pos2(
+                        x,
+                        row.response.rect.bottom() + ui.spacing().item_spacing.y * 0.5,
+                    ),
+                ],
+                stroke,
+            );
         }
     }
     if selection.clicked() {
@@ -1926,10 +2002,12 @@ fn draw_inspector(
     if std::mem::take(&mut widget.rename_focus_requested) {
         response.request_focus();
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(widget.rename_edit_value.chars().count()),
-            )));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(widget.rename_edit_value.chars().count()),
+                )));
             state.store(ui.ctx(), response.id);
         }
     }
@@ -2059,9 +2137,16 @@ impl AssetFilter {
     }
 }
 
-fn select_asset(widget: &mut EguiWidget, path: &Path, visible: &[PathBuf], modifiers: egui::Modifiers) {
+fn select_asset(
+    widget: &mut EguiWidget,
+    path: &Path,
+    visible: &[PathBuf],
+    modifiers: egui::Modifiers,
+) {
     if modifiers.shift {
-        let start = widget.asset_selection_anchor.as_ref()
+        let start = widget
+            .asset_selection_anchor
+            .as_ref()
             .and_then(|anchor| visible.iter().position(|candidate| candidate == anchor));
         let end = visible.iter().position(|candidate| candidate == path);
         if let (Some(start), Some(end)) = (start, end) {
@@ -2077,7 +2162,11 @@ fn select_asset(widget: &mut EguiWidget, path: &Path, visible: &[PathBuf], modif
         }
     }
     if modifiers.ctrl || modifiers.command {
-        if let Some(index) = widget.asset_selection.iter().position(|selected| selected == path) {
+        if let Some(index) = widget
+            .asset_selection
+            .iter()
+            .position(|selected| selected == path)
+        {
             widget.asset_selection.remove(index);
         } else {
             widget.asset_selection.push(path.to_owned());
@@ -2090,33 +2179,66 @@ fn select_asset(widget: &mut EguiWidget, path: &Path, visible: &[PathBuf], modif
 
 #[cfg(not(target_arch = "wasm32"))]
 fn draw_asset_delete_dialog(ui: &mut Ui, widget: &mut EguiWidget) {
-    let Some(request) = widget.asset_delete.clone() else { return; };
+    let Some(request) = widget.asset_delete.clone() else {
+        return;
+    };
     let mut open = true;
     let mut confirm = false;
     let mut cancel = false;
-    egui::Window::new(if request.permanent { "Permanently Delete Assets" } else { "Move Assets to Trash" })
-        .open(&mut open)
-        .collapsible(false)
-        .show(ui.ctx(), |ui| {
-            ui.label(if request.permanent {
-                "Permanently delete the selected assets and folder contents? This cannot be undone."
-            } else {
-                "Move the selected assets and folder contents to the system trash?"
-            });
-            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                for path in &request.paths { ui.label(path.display().to_string()); }
-            });
-            ui.horizontal(|ui| {
-                confirm = ui.button(if request.permanent { "Permanently Delete" } else { "Move to Trash" }).clicked();
-                if ui.button("Cancel").clicked() { cancel = true; }
-            });
+    egui::Window::new(if request.permanent {
+        "Permanently Delete Assets"
+    } else {
+        "Move Assets to Trash"
+    })
+    .open(&mut open)
+    .collapsible(false)
+    .show(ui.ctx(), |ui| {
+        ui.label(if request.permanent {
+            "Permanently delete the selected assets and folder contents? This cannot be undone."
+        } else {
+            "Move the selected assets and folder contents to the system trash?"
         });
+        egui::ScrollArea::vertical()
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for path in &request.paths {
+                    ui.label(path.display().to_string());
+                }
+            });
+        ui.horizontal(|ui| {
+            confirm = ui
+                .button(if request.permanent {
+                    "Permanently Delete"
+                } else {
+                    "Move to Trash"
+                })
+                .clicked();
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
     if confirm {
         match asset_deletion::delete_assets(Path::new("res"), &request) {
-            Ok(count) => widget.asset_delete_status = format!("{count} asset(s) {}.", if request.permanent { "deleted" } else { "moved to trash" }),
-            Err((count, error)) => widget.asset_delete_status = format!("{error} ({count} completed; folder contents may be partially deleted.)"),
+            Ok(count) => {
+                widget.asset_delete_status = format!(
+                    "{count} asset(s) {}.",
+                    if request.permanent {
+                        "deleted"
+                    } else {
+                        "moved to trash"
+                    }
+                )
+            }
+            Err((count, error)) => {
+                widget.asset_delete_status = format!(
+                    "{error} ({count} completed; folder contents may be partially deleted.)"
+                )
+            }
         }
-        widget.asset_selection.retain(|path| Path::new("res").join(path).exists());
+        widget
+            .asset_selection
+            .retain(|path| Path::new("res").join(path).exists());
         widget.asset_delete = None;
     } else if !open || cancel {
         widget.asset_delete = None;
@@ -2184,7 +2306,9 @@ fn draw_asset_rename_dialog(ui: &mut Ui, widget: &mut EguiWidget) {
         match std::fs::rename(&target_path, &destination) {
             Ok(()) => {
                 widget.asset_delete_status = format!("Renamed to '{trimmed}'.");
-                widget.asset_selection.retain(|path| Path::new("res").join(path).exists());
+                widget
+                    .asset_selection
+                    .retain(|path| Path::new("res").join(path).exists());
                 widget.pending_asset_refresh = true;
                 widget.pending_asset_rename = None;
                 widget.asset_rename_error = None;
@@ -2292,7 +2416,10 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                     name.to_string_lossy().to_lowercase().contains(&query)
                         && (!*is_file || widget.asset_filter.matches(path))
                 });
-                let visible = assets.iter().map(|(_, name, _)| directory.join(name)).collect::<Vec<_>>();
+                let visible = assets
+                    .iter()
+                    .map(|(_, name, _)| directory.join(name))
+                    .collect::<Vec<_>>();
                 let area = egui::ScrollArea::vertical()
                     .id_salt(("file_explorer", object.identity()))
                     .auto_shrink([false, false])
@@ -2301,14 +2428,27 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                             let relative = directory.join(&name);
                             let name = name.to_string_lossy();
                             if !is_file {
-                                let response = ui.selectable_label(widget.asset_selection.contains(&relative), format!("{name}/"));
+                                let response = ui.selectable_label(
+                                    widget.asset_selection.contains(&relative),
+                                    format!("{name}/"),
+                                );
                                 if response.clicked() {
-                                    select_asset(&mut widget, &relative, &visible, ui.input(|input| input.modifiers));
+                                    select_asset(
+                                        &mut widget,
+                                        &relative,
+                                        &visible,
+                                        ui.input(|input| input.modifiers),
+                                    );
                                     widget.asset_browser_focused = true;
                                 }
                                 if response.secondary_clicked() {
                                     if !widget.asset_selection.contains(&relative) {
-                                        select_asset(&mut widget, &relative, &visible, egui::Modifiers::NONE);
+                                        select_asset(
+                                            &mut widget,
+                                            &relative,
+                                            &visible,
+                                            egui::Modifiers::NONE,
+                                        );
                                     }
                                     widget.asset_browser_focused = true;
                                 }
@@ -2317,7 +2457,8 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                                 }
                                 response.context_menu(|ui| {
                                     if ui.button("Rename").clicked() {
-                                        request_asset_rename = Some((path.clone(), name.to_string()));
+                                        request_asset_rename =
+                                            Some((path.clone(), name.to_string()));
                                         ui.close();
                                     }
                                     script_tools::creation_menu(
@@ -2326,8 +2467,14 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                                         &relative,
                                     );
                                     ui.separator();
-                                    if ui.button("Delete").clicked() { pending_delete = Some(false); ui.close(); }
-                                    if ui.button("Delete Permanently").clicked() { pending_delete = Some(true); ui.close(); }
+                                    if ui.button("Delete").clicked() {
+                                        pending_delete = Some(false);
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete Permanently").clicked() {
+                                        pending_delete = Some(true);
+                                        ui.close();
+                                    }
                                 });
                                 continue;
                             }
@@ -2336,19 +2483,36 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                             let script = AssetFilter::Scripts.matches(&path);
                             let project_path = path.to_string_lossy().replace('\\', "/");
                             let response = ui.add(
-                                egui::Button::selectable(widget.asset_selection.contains(&relative), name.as_ref())
-                                    .sense(if scene { egui::Sense::click_and_drag() } else { egui::Sense::click() }),
+                                egui::Button::selectable(
+                                    widget.asset_selection.contains(&relative),
+                                    name.as_ref(),
+                                )
+                                .sense(if scene {
+                                    egui::Sense::click_and_drag()
+                                } else {
+                                    egui::Sense::click()
+                                }),
                             );
                             if scene {
                                 response.dnd_set_drag_payload(SceneAssetDrag(project_path.clone()));
                             }
                             if response.clicked() {
-                                select_asset(&mut widget, &relative, &visible, ui.input(|input| input.modifiers));
+                                select_asset(
+                                    &mut widget,
+                                    &relative,
+                                    &visible,
+                                    ui.input(|input| input.modifiers),
+                                );
                                 widget.asset_browser_focused = true;
                             }
                             if response.secondary_clicked() {
                                 if !widget.asset_selection.contains(&relative) {
-                                    select_asset(&mut widget, &relative, &visible, egui::Modifiers::NONE);
+                                    select_asset(
+                                        &mut widget,
+                                        &relative,
+                                        &visible,
+                                        egui::Modifiers::NONE,
+                                    );
                                 }
                                 widget.asset_browser_focused = true;
                             }
@@ -2388,8 +2552,14 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                                     ui.close();
                                 }
                                 ui.separator();
-                                if ui.button("Delete").clicked() { pending_delete = Some(false); ui.close(); }
-                                if ui.button("Delete Permanently").clicked() { pending_delete = Some(true); ui.close(); }
+                                if ui.button("Delete").clicked() {
+                                    pending_delete = Some(false);
+                                    ui.close();
+                                }
+                                if ui.button("Delete Permanently").clicked() {
+                                    pending_delete = Some(true);
+                                    ui.close();
+                                }
                             });
                         }
                         ui.allocate_response(ui.available_size(), egui::Sense::click())
@@ -2397,9 +2567,13 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                                 script_tools::creation_menu(ui, &script_tools_handle, &directory);
                             });
                     });
-                if ui.input(|input| input.pointer.any_pressed()
-                    && input.pointer.interact_pos().is_some_and(|position| !area.inner_rect.contains(position)))
-                {
+                if ui.input(|input| {
+                    input.pointer.any_pressed()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|position| !area.inner_rect.contains(position))
+                }) {
                     widget.asset_browser_focused = false;
                 }
                 let drop_target = ui.interact(
@@ -2408,7 +2582,8 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                     egui::Sense::hover(),
                 );
                 if drop_target.dnd_hover_payload::<usize>().is_some()
-                    && let Some(source) = drop_target.dnd_release_payload::<usize>() {
+                    && let Some(source) = drop_target.dnd_release_payload::<usize>()
+                {
                     widget.pending_save_object =
                         Some((*source, filesystem_path.to_string_lossy().into_owned()));
                 }
@@ -2431,7 +2606,9 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
             widget.asset_selection.clear();
             widget.asset_selection_anchor = None;
         }
-        if let Some(permanent) = pending_delete { widget.request_asset_delete(permanent); }
+        if let Some(permanent) = pending_delete {
+            widget.request_asset_delete(permanent);
+        }
         if let Some((target_path, current_name)) = request_asset_rename {
             widget.pending_asset_rename = Some((target_path, current_name));
             widget.asset_rename_error = None;
@@ -2533,7 +2710,11 @@ fn console_level(line: &str) -> ConsoleLevel {
         ConsoleLevel::Error
     } else if lower.starts_with("warning") || lower.contains("warning:") {
         ConsoleLevel::Warning
-    } else if lower.starts_with("compiling") || lower.starts_with("finished") || lower.starts_with("building") || lower.starts_with("validating") {
+    } else if lower.starts_with("compiling")
+        || lower.starts_with("finished")
+        || lower.starts_with("building")
+        || lower.starts_with("validating")
+    {
         ConsoleLevel::Compile
     } else if lower.starts_with("running") {
         ConsoleLevel::Running
@@ -2541,8 +2722,17 @@ fn console_level(line: &str) -> ConsoleLevel {
         ConsoleLevel::Success
     } else if lower.contains("loaded scene") || lower == ("caching the compiled project scripts.") {
         ConsoleLevel::EngineAction
-    } else if lower.starts_with("|") || lower.starts_with("-->") || lower.starts_with("=") || lower.starts_with("help:") || lower.starts_with(" |") 
-    || (lower.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start().starts_with('|') && lower.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+    } else if lower.starts_with("|")
+        || lower.starts_with("-->")
+        || lower.starts_with("=")
+        || lower.starts_with("help:")
+        || lower.starts_with(" |")
+        || (lower
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start()
+            .starts_with('|')
+            && lower.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    {
         ConsoleLevel::Explanation
     } else {
         ConsoleLevel::Info
@@ -2668,28 +2858,41 @@ mod tests {
         let context = egui::Context::default();
         let frame = |events| {
             let mut output = context.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| draw_object(ui, &object, &scene, &mut None, None, &mut None),
             );
             output.textures_delta.clear();
             output
         };
         let output = frame(Vec::new());
-        let clear = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "Clear" => Some(text.pos + egui::vec2(4.0, 5.0)),
-            _ => None,
-        }).unwrap();
+        let clear = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Clear" => {
+                    Some(text.pos + egui::vec2(4.0, 5.0))
+                }
+                _ => None,
+            })
+            .unwrap();
         for pressed in [true, false] {
             frame(vec![
                 egui::Event::PointerMoved(clear),
                 egui::Event::PointerButton {
-                    pos: clear, button: egui::PointerButton::Primary, pressed,
+                    pos: clear,
+                    button: egui::PointerButton::Primary,
+                    pressed,
                     modifiers: egui::Modifiers::NONE,
                 },
             ]);
         }
         let widget = object.get_component::<EguiWidget>().unwrap();
-        let EguiWidgetKind::Console { lines, .. } = widget.kind() else { panic!("console") };
+        let EguiWidgetKind::Console { lines, .. } = widget.kind() else {
+            panic!("console")
+        };
         assert!(lines.is_empty());
         assert_eq!(console_counts(lines), (0, 0, 0));
     }
@@ -3174,7 +3377,12 @@ mod tests {
         assert!(text.iter().any(|label| label == "Draggable Object"));
         assert!(!text.iter().any(|label| label == "Move"));
         assert!(!text.iter().any(|label| label == "-"));
-        assert!(output.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::LineSegment { .. })));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.shape, egui::Shape::LineSegment { .. }))
+        );
         output.textures_delta.clear();
     }
 
@@ -3186,37 +3394,69 @@ mod tests {
         tree.add_component(EguiWidget::scene_tree_excluding_roots(vec!["Tree".into()]));
         let context = egui::Context::default();
         let mut selected = None;
-        let mut frame = |events| context.run_ui(
-            egui::RawInput { events, ..Default::default() },
-            |ui| draw_scene_tree(ui, &tree, &scene, &mut selected, None),
-        );
+        let mut frame = |events| {
+            context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| draw_scene_tree(ui, &tree, &scene, &mut selected, None),
+            )
+        };
         let mut output = frame(vec![]);
-        let position = output.shapes.iter().find_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.galley.text() == "Target" => Some(text.pos + egui::vec2(4.0, 6.0)),
-            _ => None,
-        }).unwrap();
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Target" => {
+                    Some(text.pos + egui::vec2(4.0, 6.0))
+                }
+                _ => None,
+            })
+            .unwrap();
         output.textures_delta.clear();
         for pressed in [true, false] {
             let mut output = frame(vec![
                 egui::Event::PointerMoved(position),
-                egui::Event::PointerButton { pos: position, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
             ]);
             output.textures_delta.clear();
         }
         let mut output = frame(vec![]);
-        let delete = output.shapes.iter().find_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.galley.text() == "Delete" => Some(text.pos + egui::vec2(4.0, 6.0)),
-            _ => None,
-        }).expect("Delete is available in the context menu");
+        let delete = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Delete" => {
+                    Some(text.pos + egui::vec2(4.0, 6.0))
+                }
+                _ => None,
+            })
+            .expect("Delete is available in the context menu");
         output.textures_delta.clear();
         for pressed in [true, false] {
             let mut output = frame(vec![
                 egui::Event::PointerMoved(delete),
-                egui::Event::PointerButton { pos: delete, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton {
+                    pos: delete,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
             ]);
             output.textures_delta.clear();
         }
-        assert_eq!(tree.get_component_mut::<EguiWidget>().unwrap().take_delete_object_request(), Some(object.identity()));
+        assert_eq!(
+            tree.get_component_mut::<EguiWidget>()
+                .unwrap()
+                .take_delete_object_request(),
+            Some(object.identity())
+        );
     }
 
     #[test]
@@ -3229,7 +3469,10 @@ mod tests {
         let tree = scene.create_object("Tree");
         tree.add_component(EguiWidget::scene_tree_excluding_roots(vec!["Tree".into()]));
         let context = egui::Context::default();
-        for (object, expected) in [(normal, egui::Color32::WHITE), (linked, egui::Color32::LIGHT_BLUE)] {
+        for (object, expected) in [
+            (normal, egui::Color32::WHITE),
+            (linked, egui::Color32::LIGHT_BLUE),
+        ] {
             let name = object.name();
             let mut selected = Some(object);
             let mut output = context.run_ui(egui::RawInput::default(), |ui| {
@@ -3250,10 +3493,16 @@ mod tests {
         select_asset(&mut widget, &visible[2], &visible, egui::Modifiers::SHIFT);
         assert_eq!(widget.asset_selection, visible);
         select_asset(&mut widget, &visible[1], &visible, egui::Modifiers::CTRL);
-        assert_eq!(widget.asset_selection, vec![visible[0].clone(), visible[2].clone()]);
+        assert_eq!(
+            widget.asset_selection,
+            vec![visible[0].clone(), visible[2].clone()]
+        );
         widget.request_asset_delete(false);
         assert!(!widget.asset_delete.as_ref().unwrap().permanent);
-        assert_eq!(widget.asset_delete.as_ref().unwrap().paths, widget.asset_selection);
+        assert_eq!(
+            widget.asset_delete.as_ref().unwrap().paths,
+            widget.asset_selection
+        );
         widget.asset_delete = None;
         widget.request_asset_delete(true);
         assert!(widget.asset_delete.as_ref().unwrap().permanent);
@@ -3285,33 +3534,56 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0));
         let frame = |events| {
             let mut output = context.run_ui(
-                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
                 |ui| draw_file_explorer(ui, &browser),
             );
             output.textures_delta.clear();
             output
         };
         let output = frame(vec![]);
-        let find = |output: &egui::FullOutput, name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == name => Some(text.pos + egui::vec2(4.0, 6.0)),
-            _ => None,
-        });
+        let find = |output: &egui::FullOutput, name: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(text.pos + egui::vec2(4.0, 6.0))
+                }
+                _ => None,
+            })
+        };
         let asset = find(&output, "engine.fscn").expect("scene asset is visible");
         for pressed in [true, false] {
-            frame(vec![egui::Event::PointerMoved(asset), egui::Event::PointerButton {
-                pos: asset, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(vec![
+                egui::Event::PointerMoved(asset),
+                egui::Event::PointerButton {
+                    pos: asset,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
         }
         let output = frame(vec![]);
         assert!(find(&output, "Delete").is_some());
-        let permanent = find(&output, "Delete Permanently").expect("permanent deletion is available");
+        let permanent =
+            find(&output, "Delete Permanently").expect("permanent deletion is available");
         for pressed in [true, false] {
-            frame(vec![egui::Event::PointerMoved(permanent), egui::Event::PointerButton {
-                pos: permanent, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(vec![
+                egui::Event::PointerMoved(permanent),
+                egui::Event::PointerButton {
+                    pos: permanent,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
         }
         let widget = browser.get_component::<EguiWidget>().unwrap();
-        assert!(widget.asset_delete.as_ref().is_some_and(|request| request.permanent && request.paths == vec![PathBuf::from("engine.fscn")]));
+        assert!(widget.asset_delete.as_ref().is_some_and(
+            |request| request.permanent && request.paths == vec![PathBuf::from("engine.fscn")]
+        ));
     }
 
     #[test]
@@ -3455,7 +3727,10 @@ mod tests {
         let source = scene.create_object("Drag Source");
         let target = scene.create_object("Drop Target");
         let tree = scene.create_object("Tree");
-        tree.add_component(EguiWidget::scene_tree_excluding_roots(vec!["Tree".into(), "Browser".into()]));
+        tree.add_component(EguiWidget::scene_tree_excluding_roots(vec![
+            "Tree".into(),
+            "Browser".into(),
+        ]));
         let browser = scene.create_object("Browser");
         browser.add_component(EguiWidget::file_explorer());
         let context = egui::Context::default();
@@ -3463,41 +3738,67 @@ mod tests {
         let mut selected = None;
         let mut frame = |events| {
             let mut output = context.run_ui(
-                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
-                |ui| ui.columns(2, |columns| {
-                    draw_scene_tree(&mut columns[0], &tree, &scene, &mut selected, None);
-                    draw_file_explorer(&mut columns[1], &browser);
-                }),
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.columns(2, |columns| {
+                        draw_scene_tree(&mut columns[0], &tree, &scene, &mut selected, None);
+                        draw_file_explorer(&mut columns[1], &browser);
+                    })
+                },
             );
             output.textures_delta.clear();
             output
         };
         let find = |output: &egui::FullOutput, label: &str| {
-            output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + egui::vec2(4.0, 6.0)),
-                _ => None,
-            }).unwrap()
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + egui::vec2(4.0, 6.0))
+                    }
+                    _ => None,
+                })
+                .unwrap()
         };
         let output = frame(Vec::new());
         let source_pos = find(&output, "Drag Source");
         let target_pos = find(&output, "Drop Target");
         let asset_pos = find(&output, "engine.fscn");
         let button = |pos, pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
         };
-        frame(vec![egui::Event::PointerMoved(source_pos), button(source_pos, true)]);
+        frame(vec![
+            egui::Event::PointerMoved(source_pos),
+            button(source_pos, true),
+        ]);
         frame(vec![egui::Event::PointerMoved(asset_pos)]);
         frame(vec![button(asset_pos, false)]);
         assert_eq!(
-            browser.get_component_mut::<EguiWidget>().unwrap().take_save_object_request(),
+            browser
+                .get_component_mut::<EguiWidget>()
+                .unwrap()
+                .take_save_object_request(),
             Some((source.identity(), "res/".to_owned()))
         );
 
-        frame(vec![egui::Event::PointerMoved(asset_pos), button(asset_pos, true)]);
+        frame(vec![
+            egui::Event::PointerMoved(asset_pos),
+            button(asset_pos, true),
+        ]);
         frame(vec![egui::Event::PointerMoved(target_pos)]);
         frame(vec![button(target_pos, false)]);
         assert_eq!(
-            tree.get_component_mut::<EguiWidget>().unwrap().take_scene_drop_request(),
+            tree.get_component_mut::<EguiWidget>()
+                .unwrap()
+                .take_scene_drop_request(),
             Some(("res/engine.fscn".to_owned(), target.identity()))
         );
     }
@@ -3515,7 +3816,10 @@ mod tests {
         let mut selected = None;
         let mut frame = |events| {
             let mut output = context.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| draw_scene_tree(ui, &tree, &scene, &mut selected, None),
             );
             output.textures_delta.clear();
@@ -3523,7 +3827,9 @@ mod tests {
         };
         let find = |output: &egui::FullOutput, label: &str| {
             output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + egui::vec2(4.0, 5.0)),
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + egui::vec2(4.0, 5.0))
+                }
                 _ => None,
             })
         };
@@ -3539,28 +3845,55 @@ mod tests {
         let mut opened = None;
         for _ in 0..2 {
             for pressed in [true, false] {
-                frame(vec![egui::Event::PointerMoved(position), egui::Event::PointerButton {
-                    pos: position, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-                }]);
-                if let Some(path) = tree.get_component_mut::<EguiWidget>().unwrap().take_open_linked_request() {
+                frame(vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                if let Some(path) = tree
+                    .get_component_mut::<EguiWidget>()
+                    .unwrap()
+                    .take_open_linked_request()
+                {
                     opened = Some(path);
                 }
             }
         }
         assert_eq!(opened, Some("res/engine.fscn".to_owned()));
         for pressed in [true, false] {
-            frame(vec![egui::Event::PointerMoved(position), egui::Event::PointerButton {
-                pos: position, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
         }
         let output = frame(Vec::new());
         let local = find(&output, "Make Local").unwrap();
         for pressed in [true, false] {
-            frame(vec![egui::Event::PointerMoved(local), egui::Event::PointerButton {
-                pos: local, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(vec![
+                egui::Event::PointerMoved(local),
+                egui::Event::PointerButton {
+                    pos: local,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
         }
-        assert_eq!(tree.get_component_mut::<EguiWidget>().unwrap().take_make_local_request(), Some(linked.identity()));
+        assert_eq!(
+            tree.get_component_mut::<EguiWidget>()
+                .unwrap()
+                .take_make_local_request(),
+            Some(linked.identity())
+        );
     }
 
     #[test]
@@ -3575,7 +3908,10 @@ mod tests {
         let mut frame = |events| {
             let mut output = context.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
                     events,
                     ..Default::default()
                 },
@@ -3585,10 +3921,16 @@ mod tests {
             output
         };
         let output = frame(Vec::new());
-        let position = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
-            _ => None,
-        }).unwrap();
+        let position = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                    _ => None,
+                })
+                .unwrap()
+        };
         let back = position("<");
         let title = position("Level One");
         let add = position("+");
@@ -3599,10 +3941,17 @@ mod tests {
             frame(vec![
                 egui::Event::PointerMoved(back),
                 egui::Event::PointerButton {
-                    pos: back, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    pos: back,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
                 },
             ]);
         }
-        assert!(tree.get_component_mut::<EguiWidget>().unwrap().take_scene_back_request());
+        assert!(
+            tree.get_component_mut::<EguiWidget>()
+                .unwrap()
+                .take_scene_back_request()
+        );
     }
 }

@@ -318,20 +318,19 @@ impl PhysicsWorld3D {
                     entry.parent_identity = parent_identity;
                     transform.set_render_position(None);
                 } else {
-                    let delta = entry.current_position.relative_offset(entry.previous_position);
-                    transform
-                        .set_render_position(Some(entry.previous_position.translated_by(delta * alpha)));
+                    let delta = entry
+                        .current_position
+                        .relative_offset(entry.previous_position);
+                    transform.set_render_position(Some(
+                        entry.previous_position.translated_by(delta * alpha),
+                    ));
                 }
             }
         }
     }
 
     pub(crate) fn clear_render_interpolation(&self) {
-        for entry in self
-            .bodies
-            .values()
-            .filter(|entry| entry.signature.dynamic)
-        {
+        for entry in self.bodies.values().filter(|entry| entry.signature.dynamic) {
             if let Some(mut transform) = entry.object.get_component_mut::<Transform3D>() {
                 transform.set_render_position(None);
             }
@@ -636,12 +635,27 @@ mod tests {
         assert!(!serialized.contains("render_position"));
         drop(transform);
         physics.clear_render_interpolation();
-        assert_eq!(object.get_component::<Transform3D>().unwrap().render_position(), actual);
+        assert_eq!(
+            object
+                .get_component::<Transform3D>()
+                .unwrap()
+                .render_position(),
+            actual
+        );
         physics.step(&scene, Duration::from_millis(100));
         physics.apply_render_interpolation(0.0);
-        assert_eq!(object.get_component::<Transform3D>().unwrap().render_position(), actual);
+        assert_eq!(
+            object
+                .get_component::<Transform3D>()
+                .unwrap()
+                .render_position(),
+            actual
+        );
         physics.apply_render_interpolation(0.5);
-        let next = object.get_component::<Transform3D>().unwrap().render_position();
+        let next = object
+            .get_component::<Transform3D>()
+            .unwrap()
+            .render_position();
         assert!((next.relative_to(start).x - 0.3).abs() < 0.002);
         physics.clear_render_interpolation();
     }
@@ -657,11 +671,16 @@ mod tests {
         let mut physics = PhysicsWorld3D::new();
         physics.set_gravity([0.0, 0.0, 0.0]);
         physics.step(&scene, Duration::from_millis(100));
-        object.get_component_mut::<Transform3D>().unwrap()
+        object
+            .get_component_mut::<Transform3D>()
+            .unwrap()
             .override_position(cgmath::Vector3::new(100.0, 0.0, 0.0));
         physics.apply_render_interpolation(0.5);
         let transform = object.get_component::<Transform3D>().unwrap();
-        assert_eq!(transform.render_position(), ChunkPosition3D::from_3d(&transform));
+        assert_eq!(
+            transform.render_position(),
+            ChunkPosition3D::from_3d(&transform)
+        );
     }
 
     #[test]
@@ -678,7 +697,10 @@ mod tests {
         physics.reset_render_interpolation();
         physics.apply_render_interpolation(0.0);
         let transform = object.get_component::<Transform3D>().unwrap();
-        assert_eq!(transform.render_position(), ChunkPosition3D::from_3d(&transform));
+        assert_eq!(
+            transform.render_position(),
+            ChunkPosition3D::from_3d(&transform)
+        );
     }
 
     #[test]

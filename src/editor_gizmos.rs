@@ -193,10 +193,16 @@ impl TransformGizmos {
                         ui.selectable_value(&mut self.tool, Tool::Rotate, "Rotate");
                         ui.selectable_value(&mut self.tool, Tool::Scale, "Scale");
                         ui.separator();
-                        if ui.selectable_label(self.space == Space::World, "World").clicked() {
+                        if ui
+                            .selectable_label(self.space == Space::World, "World")
+                            .clicked()
+                        {
                             self.preferred_space = Space::World;
                         }
-                        if ui.selectable_label(self.space == Space::Local, "Local").clicked() {
+                        if ui
+                            .selectable_label(self.space == Space::Local, "Local")
+                            .clicked()
+                        {
                             self.preferred_space = Space::Local;
                         }
                         ui.checkbox(&mut self.snap, "Snap");
@@ -298,7 +304,11 @@ impl TransformGizmos {
             Initial::TwoD(t) => Matrix3::from_angle_z(Rad(t.rotation())),
         };
         let local = parent * rotation;
-        let parent_lengths = [parent.x.magnitude(), parent.y.magnitude(), parent.z.magnitude()];
+        let parent_lengths = [
+            parent.x.magnitude(),
+            parent.y.magnitude(),
+            parent.z.magnitude(),
+        ];
         let parent_uniform = (parent_lengths[0] - parent_lengths[1]).abs() < 1.0e-4
             && (is_2d || (parent_lengths[1] - parent_lengths[2]).abs() < 1.0e-4)
             && parent.x.dot(parent.y).abs() < 1.0e-4
@@ -306,14 +316,23 @@ impl TransformGizmos {
             && parent.y.dot(parent.z).abs() < 1.0e-4;
         let world_axes = [Vector3::unit_x(), Vector3::unit_y(), Vector3::unit_z()];
         let local_columns = [local.x, local.y, local.z];
-        let world_scale_representable = world_axes.iter().take(if is_2d { 2 } else { 3 }).all(|axis| {
-            local_columns.iter().take(if is_2d { 2 } else { 3 }).any(|column| {
-                column.magnitude2() > 1.0e-8 && column.normalize().dot(*axis).abs() > 0.9999
-            })
-        });
+        let world_scale_representable =
+            world_axes
+                .iter()
+                .take(if is_2d { 2 } else { 3 })
+                .all(|axis| {
+                    local_columns
+                        .iter()
+                        .take(if is_2d { 2 } else { 3 })
+                        .any(|column| {
+                            column.magnitude2() > 1.0e-8
+                                && column.normalize().dot(*axis).abs() > 0.9999
+                        })
+                });
         let next_space = if self.preferred_space == Space::World
             && ((self.tool == Tool::Rotate && !parent_uniform)
-                || (self.tool == Tool::Scale && !world_scale_representable)) {
+                || (self.tool == Tool::Scale && !world_scale_representable))
+        {
             Space::Local
         } else {
             self.preferred_space
@@ -411,7 +430,8 @@ impl TransformGizmos {
                         0.0,
                         colors[axis],
                     );
-                } else if let Some(end) = project(center + axes[axis] * distance, projection, rect) {
+                } else if let Some(end) = project(center + axes[axis] * distance, projection, rect)
+                {
                     let direction = end - origin;
                     if direction.length() < 5.0 {
                         continue;
@@ -791,10 +811,28 @@ mod tests {
         let object = parent.create_object("Object");
         object.add_component(Transform3D::new());
         let camera = camera(&mut scene);
-        let mut gizmos = TransformGizmos { tool: Tool::Rotate, ..Default::default() };
-        drag(&mut gizmos, &object, &camera, egui::pos2(505.0, 300.0), egui::pos2(400.0, 195.0));
+        let mut gizmos = TransformGizmos {
+            tool: Tool::Rotate,
+            ..Default::default()
+        };
+        drag(
+            &mut gizmos,
+            &object,
+            &camera,
+            egui::pos2(505.0, 300.0),
+            egui::pos2(400.0, 195.0),
+        );
         assert!(matches!(gizmos.space, Space::Local));
-        assert!(object.get_component::<Transform3D>().unwrap().rotation().v.z.abs() > 0.1);
+        assert!(
+            object
+                .get_component::<Transform3D>()
+                .unwrap()
+                .rotation()
+                .v
+                .z
+                .abs()
+                > 0.1
+        );
     }
 
     #[test]
@@ -805,13 +843,22 @@ mod tests {
         transform.override_rotation(Quaternion::from_angle_z(Rad(std::f32::consts::FRAC_PI_4)));
         object.add_component(transform);
         let camera = camera(&mut scene);
-        let mut gizmos = TransformGizmos { tool: Tool::Scale, ..Default::default() };
+        let mut gizmos = TransformGizmos {
+            tool: Tool::Scale,
+            ..Default::default()
+        };
         let ctx = egui::Context::default();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let frame = |gizmos: &mut TransformGizmos| {
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |_| {
-                gizmos.show(&ctx, rect, Some(&object), &camera);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |_| {
+                    gizmos.show(&ctx, rect, Some(&object), &camera);
+                },
+            );
             output.textures_delta.clear();
         };
         frame(&mut gizmos);
@@ -827,7 +874,10 @@ mod tests {
         assert!(gizmos.space == Space::Local);
         gizmos.preferred_space = Space::World;
         gizmos.tool = Tool::Scale;
-        object.get_component_mut::<Transform3D>().unwrap().override_rotation(Quaternion::from_angle_z(Rad(0.0)));
+        object
+            .get_component_mut::<Transform3D>()
+            .unwrap()
+            .override_rotation(Quaternion::from_angle_z(Rad(0.0)));
         frame(&mut gizmos);
         assert!(gizmos.space == Space::World);
     }
@@ -840,26 +890,51 @@ mod tests {
         transform.override_rotation(Quaternion::from_angle_z(Rad(std::f32::consts::FRAC_PI_4)));
         object.add_component(transform);
         let camera = camera(&mut scene);
-        let mut gizmos = TransformGizmos { tool: Tool::Scale, ..Default::default() };
+        let mut gizmos = TransformGizmos {
+            tool: Tool::Scale,
+            ..Default::default()
+        };
         let ctx = egui::Context::default();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let frame = |gizmos: &mut TransformGizmos, events| {
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |_| {
-                gizmos.show(&ctx, rect, Some(&object), &camera);
-            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    gizmos.show(&ctx, rect, Some(&object), &camera);
+                },
+            );
             output.textures_delta.clear();
             output
         };
         frame(&mut gizmos, vec![]);
         let output = frame(&mut gizmos, vec![]);
-        let local = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "Local" => Some(text.pos + egui::vec2(4.0, 6.0)),
-            _ => None,
-        }).expect("Local button is visible");
+        let local = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Local" => {
+                    Some(text.pos + egui::vec2(4.0, 6.0))
+                }
+                _ => None,
+            })
+            .expect("Local button is visible");
         for pressed in [true, false] {
-            frame(&mut gizmos, vec![egui::Event::PointerMoved(local), egui::Event::PointerButton {
-                pos: local, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(
+                &mut gizmos,
+                vec![
+                    egui::Event::PointerMoved(local),
+                    egui::Event::PointerButton {
+                        pos: local,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
         }
         assert!(gizmos.settings().space == Space::Local);
         gizmos.tool = Tool::Move;

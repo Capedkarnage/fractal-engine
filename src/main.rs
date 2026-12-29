@@ -11,8 +11,8 @@ use engine::{
             script_runtime,
             sprite2d::Sprite2D,
             ui::{
-                AssetFilter, ConsolePerformance, DockPanelKind, EditorPanelLayout, EguiWidget, EguiWidgetKind,
-                editor_panel_layout, set_editor_panel_layout,
+                AssetFilter, ConsolePerformance, DockPanelKind, EditorPanelLayout, EguiWidget,
+                EguiWidgetKind, editor_panel_layout, set_editor_panel_layout,
             },
             viewport::{EditorGizmoViewport, Viewport, ViewportScene},
             world_environment::WorldEnvironment,
@@ -28,6 +28,7 @@ use engine::{
     },
     egui,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -36,7 +37,6 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Duration,
 };
-use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod project_build;
@@ -439,7 +439,10 @@ enum LeaveAction {
 
 enum LeaveSaveState {
     ChoosingPath,
-    SavingScene { expected_message: String, path: PathBuf },
+    SavingScene {
+        expected_message: String,
+        path: PathBuf,
+    },
     SavingSettings,
 }
 
@@ -465,7 +468,12 @@ struct UndoHistory {
 
 impl Default for UndoHistory {
     fn default() -> Self {
-        Self { limit: 64, entries: VecDeque::new(), current: None, grouping: false }
+        Self {
+            limit: 64,
+            entries: VecDeque::new(),
+            current: None,
+            grouping: false,
+        }
     }
 }
 
@@ -515,7 +523,12 @@ struct EditorRenderOptions {
 
 impl Default for EditorRenderOptions {
     fn default() -> Self {
-        Self { wireframe: false, colliders: false, overlay: false, gizmos: true }
+        Self {
+            wireframe: false,
+            colliders: false,
+            overlay: false,
+            gizmos: true,
+        }
     }
 }
 
@@ -651,10 +664,20 @@ impl EngineEditor {
         match scene.serialize_excluding_roots(&self.editor_roots) {
             Ok(serialized) => {
                 self.undo_tracking_error = None;
-                let selection = self.selected_object.borrow().as_ref()
-                    .filter(|selected| scene.descendants().any(|object| object.is_same_object(selected)))
+                let selection = self
+                    .selected_object
+                    .borrow()
+                    .as_ref()
+                    .filter(|selected| {
+                        scene
+                            .descendants()
+                            .any(|object| object.is_same_object(selected))
+                    })
                     .map(ObjectReference::from_object);
-                Some(UndoSnapshot { serialized, selection })
+                Some(UndoSnapshot {
+                    serialized,
+                    selection,
+                })
             }
             Err(error) => {
                 let message = format!("Cannot track undo history: {error:#}");
@@ -689,9 +712,11 @@ impl EngineEditor {
             || self.pending_scene_open.is_some()
             || self.scene_change_in_flight.is_some()
             || self.build_receiver.is_some()
-            || self.pending_commands.borrow().iter().any(|command| {
-                !matches!(command, EditorCommand::ToggleRenderMode(_))
-            })
+            || self
+                .pending_commands
+                .borrow()
+                .iter()
+                .any(|command| !matches!(command, EditorCommand::ToggleRenderMode(_)))
         {
             self.set_status("Wait for the current operation to finish before undoing.");
             return;
@@ -704,10 +729,12 @@ impl EngineEditor {
             self.set_status("Nothing to undo.");
             return;
         };
-        self.pending_commands.borrow_mut().push(EditorCommand::UndoScene {
-            serialized: snapshot.serialized.clone(),
-            preserved_roots: self.editor_roots.clone(),
-        });
+        self.pending_commands
+            .borrow_mut()
+            .push(EditorCommand::UndoScene {
+                serialized: snapshot.serialized.clone(),
+                preserved_roots: self.editor_roots.clone(),
+            });
         self.undo_in_flight = Some(snapshot);
     }
 
@@ -783,10 +810,14 @@ impl EngineEditor {
             render: self.render_options.clone(),
             gizmo: self.transform_gizmos.settings(),
             camera_speed: self.editor_camera_speed,
-            asset_filter: self.file_explorer_widget.as_ref()
+            asset_filter: self
+                .file_explorer_widget
+                .as_ref()
                 .and_then(|object| object.get_component::<EguiWidget>())
                 .map_or(AssetFilter::default(), |widget| widget.asset_filter()),
-            console_collapsed: self.console_widget.as_ref()
+            console_collapsed: self
+                .console_widget
+                .as_ref()
                 .and_then(|object| object.get_component::<EguiWidget>())
                 .is_some_and(|widget| widget.console_collapsed()),
             export_target: self.export_target,
@@ -801,7 +832,10 @@ impl EngineEditor {
         let result = (|| -> Result<()> {
             std::fs::create_dir_all(&directory)?;
             let text = ron::ser::to_string_pretty(&options, ron::ser::PrettyConfig::default())?;
-            engine::core::file_io::write_atomic(&directory.join("editor-options.ron"), text.as_bytes())?;
+            engine::core::file_io::write_atomic(
+                &directory.join("editor-options.ron"),
+                text.as_bytes(),
+            )?;
             Ok(())
         })();
         match result {
@@ -818,7 +852,8 @@ impl EngineEditor {
 
     fn update_playback_shortcut(&mut self, play_pause: bool, stop: bool) {
         if stop {
-            self.requested_playback_action.set(Some(PlaybackAction::Stop));
+            self.requested_playback_action
+                .set(Some(PlaybackAction::Stop));
         } else if play_pause {
             self.requested_playback_action
                 .set(Some(match self.simulation_state.get() {
@@ -950,7 +985,9 @@ impl EngineEditor {
         );
         let undo_button = Self::add_widget(&mut edit_menu, "Undo", EguiWidget::button("Undo"));
         let requested_undo = Rc::clone(&self.requested_undo);
-        undo_button.activated().connect(move |_| requested_undo.set(true));
+        undo_button
+            .activated()
+            .connect(move |_| requested_undo.set(true));
 
         let save_button =
             Self::add_widget(&mut file_menu, "Save Scene", EguiWidget::button("Save"));
@@ -982,7 +1019,9 @@ impl EngineEditor {
             EguiWidget::button("Editor Settings"),
         );
         let editor_settings_open = Rc::clone(&self.editor_settings_open);
-        editor_settings.activated().connect(move |_| editor_settings_open.set(true));
+        editor_settings
+            .activated()
+            .connect(move |_| editor_settings_open.set(true));
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1110,7 +1149,10 @@ impl EngineEditor {
     }
 
     fn is_main_scene(&self, scene: &Scene) -> bool {
-        let current = self.saved_scene_path.as_deref().or_else(|| scene.source_path());
+        let current = self
+            .saved_scene_path
+            .as_deref()
+            .or_else(|| scene.source_path());
         let (Some(current), Some(main)) = (current, self.main_scene_path()) else {
             return false;
         };
@@ -1166,23 +1208,39 @@ impl EngineEditor {
     }
 
     fn scene_has_unsaved_changes(&mut self, scene: &Scene) -> bool {
-        let pending_rename = self.inspector_widget.as_ref()
+        let pending_rename = self
+            .inspector_widget
+            .as_ref()
             .and_then(|inspector| inspector.get_component::<EguiWidget>())
             .is_some_and(|widget| widget.has_pending_rename(scene));
-        let pending_edits = self.pending_commands.borrow().iter().any(|command| matches!(command,
-            EditorCommand::CreateObject { .. } | EditorCommand::CreateRootObject { .. }
-            | EditorCommand::CreateCube { .. } | EditorCommand::DestroyObject(_)
-            | EditorCommand::RenameObject { .. } | EditorCommand::AddComponent { .. }
-            | EditorCommand::RemoveComponent { .. } | EditorCommand::LoadMeshAsset { .. }
-            | EditorCommand::InstantiatePrefab { .. } | EditorCommand::MakePrefabLocal { .. }
-            | EditorCommand::ReparentObject { .. } | EditorCommand::SetChunkSizes { .. }
-        ));
+        let pending_edits = self.pending_commands.borrow().iter().any(|command| {
+            matches!(
+                command,
+                EditorCommand::CreateObject { .. }
+                    | EditorCommand::CreateRootObject { .. }
+                    | EditorCommand::CreateCube { .. }
+                    | EditorCommand::DestroyObject(_)
+                    | EditorCommand::RenameObject { .. }
+                    | EditorCommand::AddComponent { .. }
+                    | EditorCommand::RemoveComponent { .. }
+                    | EditorCommand::LoadMeshAsset { .. }
+                    | EditorCommand::InstantiatePrefab { .. }
+                    | EditorCommand::MakePrefabLocal { .. }
+                    | EditorCommand::ReparentObject { .. }
+                    | EditorCommand::SetChunkSizes { .. }
+            )
+        });
         if pending_rename || pending_edits {
             return true;
         }
-        let Some(saved) = self.saved_scene_snapshot.as_ref() else { return true; };
+        let Some(saved) = self.saved_scene_snapshot.as_ref() else {
+            return true;
+        };
         let local_path = self.saved_scene_path.as_deref().or_else(|| {
-            scene.source_is_local().then(|| scene.source_path()).flatten()
+            scene
+                .source_is_local()
+                .then(|| scene.source_path())
+                .flatten()
         });
         if local_path.is_some_and(|path| !path.is_file()) {
             return true;
@@ -1234,16 +1292,22 @@ impl EngineEditor {
             return;
         }
         let path = self.saved_scene_path.clone().or_else(|| {
-            scene.source_is_local().then(|| scene.source_path().map(PathBuf::from)).flatten()
+            scene
+                .source_is_local()
+                .then(|| scene.source_path().map(PathBuf::from))
+                .flatten()
         });
         if let Some(path) = path {
             self.scene_save_in_flight = Some(path.clone());
-            self.pending_commands.borrow_mut().push(EditorCommand::SaveSceneExcludingRoots {
-                path,
-                excluded_roots: self.editor_roots.clone(),
-            });
+            self.pending_commands
+                .borrow_mut()
+                .push(EditorCommand::SaveSceneExcludingRoots {
+                    path,
+                    excluded_roots: self.editor_roots.clone(),
+                });
         } else {
-            self.scene_file_path = scene.source_path()
+            self.scene_file_path = scene
+                .source_path()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "res/scene.fscn".to_owned());
             self.confirm_scene_overwrite = false;
@@ -1448,18 +1512,25 @@ impl EngineEditor {
         if let Some((_, _, _, _, Some((path, identity)), _, _, _)) = &requests
             && let Some(object) = scene.find_object_by_identity(*identity)
         {
-            self.pending_commands.borrow_mut().push(EditorCommand::InstantiatePrefab {
-                parent: object,
-                prefab_path: path.clone(),
-            });
+            self.pending_commands
+                .borrow_mut()
+                .push(EditorCommand::InstantiatePrefab {
+                    parent: object,
+                    prefab_path: path.clone(),
+                });
         }
         if let Some((_, _, _, _, _, Some(identity), _, _)) = &requests
             && let Some(instance) = scene.find_object_by_identity(*identity)
         {
-            self.pending_commands.borrow_mut().push(EditorCommand::MakePrefabLocal { instance });
+            self.pending_commands
+                .borrow_mut()
+                .push(EditorCommand::MakePrefabLocal { instance });
         }
         if let Some((_, _, _, _, _, _, Some(path), _)) = &requests {
-            self.begin_leave(LeaveAction::Open(SceneOpenTarget::File { path: PathBuf::from(path), back: false }));
+            self.begin_leave(LeaveAction::Open(SceneOpenTarget::File {
+                path: PathBuf::from(path),
+                back: false,
+            }));
         } else if let Some((_, _, _, _, _, _, _, true)) = requests
             && let Some(target) = self.scene_back_target(scene)
         {
@@ -1537,10 +1608,12 @@ impl EngineEditor {
                 let name = object.name().replace(['/', '\\'], "_");
                 self.scene_file_path = PathBuf::from(directory)
                     .join(format!("{name}.fscn"))
-                    .to_string_lossy().into_owned();
+                    .to_string_lossy()
+                    .into_owned();
                 self.scene_save_object = Some(object);
                 self.confirm_scene_overwrite = false;
-                self.scene_file_action.set(Some(SceneFileAction::SaveObject));
+                self.scene_file_action
+                    .set(Some(SceneFileAction::SaveObject));
             } else {
                 self.set_status("Cannot find the dragged object.");
             }
@@ -1660,7 +1733,8 @@ impl EngineEditor {
                 SimulationState::Running => {}
                 SimulationState::Paused => self.simulation_state.set(SimulationState::Running),
                 SimulationState::Stopped => {
-                    if self.pending_scene_open.is_some() || self.scene_change_in_flight.is_some()
+                    if self.pending_scene_open.is_some()
+                        || self.scene_change_in_flight.is_some()
                         || self.undo_in_flight.is_some()
                     {
                         self.set_status("Wait for the scene to finish opening before playing.");
@@ -1923,7 +1997,9 @@ impl EngineEditor {
                             return;
                         }
                         match self.load_project_scripts() {
-                            Ok(count) => self.finish_loaded_build(scene, pending_scene, play, count),
+                            Ok(count) => {
+                                self.finish_loaded_build(scene, pending_scene, play, count)
+                            }
                             Err(error) => {
                                 self.pending_previous_scene = None;
                                 self.set_status(format!(
@@ -1931,7 +2007,6 @@ impl EngineEditor {
                                 ));
                             }
                         }
-
                     }
                     Err(error) => {
                         self.pending_previous_scene = None;
@@ -2324,7 +2399,10 @@ impl EngineEditor {
                 if path.is_empty() {
                     ui.colored_label(ui.visuals().error_fg_color, "Enter a scene file path.");
                 } else if !valid_object_path {
-                    ui.colored_label(ui.visuals().error_fg_color, "Object scenes must use the .fscn extension.");
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Object scenes must use the .fscn extension.",
+                    );
                 } else if action != SceneFileAction::Load && std::path::Path::new(path).exists() {
                     ui.checkbox(&mut self.confirm_scene_overwrite, "Overwrite existing file");
                 }
@@ -2398,7 +2476,9 @@ impl EngineEditor {
             && self.draft_game_settings != self.game_settings;
         let mut busy = self.build_receiver.is_some();
         #[cfg(not(target_arch = "wasm32"))]
-        { busy |= self.export_receiver.is_some(); }
+        {
+            busy |= self.export_receiver.is_some();
+        }
         if !scene_dirty && !settings_dirty {
             if busy {
                 self.set_status("Wait for the current build or export to finish.");
@@ -2438,7 +2518,9 @@ impl EngineEditor {
                 busy = true;
             }
             ui.horizontal(|ui| {
-                save = ui.add_enabled(!busy, egui::Button::new("Save and continue")).clicked();
+                save = ui
+                    .add_enabled(!busy, egui::Button::new("Save and continue"))
+                    .clicked();
                 discard = ui
                     .add_enabled(!busy, egui::Button::new("Discard and continue"))
                     .clicked();
@@ -2456,17 +2538,23 @@ impl EngineEditor {
             if !scene_dirty && settings_dirty {
                 if let Some(settings) = self.draft_game_settings.clone() {
                     self.leave_save_state = Some(LeaveSaveState::SavingSettings);
-                    self.pending_commands.borrow_mut().push(EditorCommand::SetProjectSettings(settings));
+                    self.pending_commands
+                        .borrow_mut()
+                        .push(EditorCommand::SetProjectSettings(settings));
                 }
                 return;
             }
             let saved_path = self.saved_scene_path.as_deref().or_else(|| {
-                scene.source_is_local().then(|| scene.source_path()).flatten()
+                scene
+                    .source_is_local()
+                    .then(|| scene.source_path())
+                    .flatten()
             });
             if let Some(path) = saved_path {
                 self.queue_leave_scene_save(path.to_owned());
             } else {
-                self.scene_file_path = scene.source_path()
+                self.scene_file_path = scene
+                    .source_path()
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "res/scene.fscn".to_owned());
                 self.confirm_scene_overwrite = false;
@@ -2555,9 +2643,12 @@ impl Game for EngineEditor {
             self.undo_restored = false;
             if let Some(snapshot) = self.undo_in_flight.take() {
                 self.undo_history.entries.pop_back();
-                *self.selected_object.borrow_mut() = snapshot.selection.as_ref().and_then(|reference| {
-                    self.editor_roots.first().and_then(|root| reference.resolve(root))
-                });
+                *self.selected_object.borrow_mut() =
+                    snapshot.selection.as_ref().and_then(|reference| {
+                        self.editor_roots
+                            .first()
+                            .and_then(|root| reference.resolve(root))
+                    });
             }
             if let Some(snapshot) = self.capture_undo_snapshot(scene) {
                 self.undo_history.current = Some(snapshot);
@@ -2576,7 +2667,10 @@ impl Game for EngineEditor {
             self.observe_undo(scene, self.undo_interacting);
         }
         if std::mem::take(&mut self.refresh_scene_baseline) {
-            self.capture_scene_baseline(scene, self.saved_scene_path.is_some() || scene.source_path().is_some());
+            self.capture_scene_baseline(
+                scene,
+                self.saved_scene_path.is_some() || scene.source_path().is_some(),
+            );
         }
     }
 
@@ -2594,7 +2688,10 @@ impl Game for EngineEditor {
         if let Some(error) = self.startup_scene_error.take() {
             self.set_status(error);
             if let StartupScene::File(path) = &settings.startup_scene {
-                self.request_scene_open(SceneOpenTarget::File { path: path.into(), back: true });
+                self.request_scene_open(SceneOpenTarget::File {
+                    path: path.into(),
+                    back: true,
+                });
             }
         }
     }
@@ -2604,14 +2701,20 @@ impl Game for EngineEditor {
     }
 
     fn editor_command_result(&mut self, message: &str, result: Result<(), String>) {
-        if self.scene_save_in_flight.as_ref().is_some_and(|path| message == format!("Saved scene '{}'", path.display())) {
+        if self
+            .scene_save_in_flight
+            .as_ref()
+            .is_some_and(|path| message == format!("Saved scene '{}'", path.display()))
+        {
             let path = self.scene_save_in_flight.take().unwrap();
             if result.is_ok() {
                 self.saved_scene_path = Some(path);
             }
         }
         let is_leave_save_result = match &self.leave_save_state {
-            Some(LeaveSaveState::SavingScene { expected_message, .. }) => expected_message == message,
+            Some(LeaveSaveState::SavingScene {
+                expected_message, ..
+            }) => expected_message == message,
             Some(LeaveSaveState::SavingSettings) => message == "Game settings updated",
             _ => false,
         };
@@ -2626,7 +2729,9 @@ impl Game for EngineEditor {
                             && let Some(settings) = self.draft_game_settings.clone()
                         {
                             self.leave_save_state = Some(LeaveSaveState::SavingSettings);
-                            self.pending_commands.borrow_mut().push(EditorCommand::SetProjectSettings(settings));
+                            self.pending_commands
+                                .borrow_mut()
+                                .push(EditorCommand::SetProjectSettings(settings));
                         } else {
                             self.leave_ready = true;
                         }
@@ -2636,13 +2741,19 @@ impl Game for EngineEditor {
                 }
             }
         }
-        if self.scene_change_in_flight.as_ref().is_some_and(|change| change.expected_message == message) {
+        if self
+            .scene_change_in_flight
+            .as_ref()
+            .is_some_and(|change| change.expected_message == message)
+        {
             let change = self.scene_change_in_flight.take().unwrap();
             if result.is_ok() {
                 self.undo_reset_after_load = true;
                 self.refresh_scene_baseline = true;
                 self.saved_scene_path = None;
-                self.scene_file_path = change.source_path.as_ref()
+                self.scene_file_path = change
+                    .source_path
+                    .as_ref()
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "res/scene.fscn".to_owned());
                 if change.pop_history {
@@ -2696,13 +2807,31 @@ impl Game for EngineEditor {
         if std::mem::take(&mut self.restore_render_options) {
             for enabled in [false, true] {
                 for (mode, current, desired) in [
-                    (RenderMode::Wireframe, current_render.wireframe, self.render_options.wireframe),
-                    (RenderMode::ColliderView, current_render.colliders, self.render_options.colliders),
-                    (RenderMode::WireframeOverlay, current_render.overlay, self.render_options.overlay),
-                    (RenderMode::Gizmos, current_render.gizmos, self.render_options.gizmos),
+                    (
+                        RenderMode::Wireframe,
+                        current_render.wireframe,
+                        self.render_options.wireframe,
+                    ),
+                    (
+                        RenderMode::ColliderView,
+                        current_render.colliders,
+                        self.render_options.colliders,
+                    ),
+                    (
+                        RenderMode::WireframeOverlay,
+                        current_render.overlay,
+                        self.render_options.overlay,
+                    ),
+                    (
+                        RenderMode::Gizmos,
+                        current_render.gizmos,
+                        self.render_options.gizmos,
+                    ),
                 ] {
                     if current != desired && desired == enabled {
-                        self.pending_commands.borrow_mut().push(EditorCommand::ToggleRenderMode(mode));
+                        self.pending_commands
+                            .borrow_mut()
+                            .push(EditorCommand::ToggleRenderMode(mode));
                     }
                 }
             }
@@ -2736,7 +2865,9 @@ impl Game for EngineEditor {
     fn egui_ui(&mut self, ui: &mut egui::Ui, scene: &Scene) {
         #[cfg(not(target_arch = "wasm32"))]
         self.initialize_panel_layout(ui.ctx());
-        let asset_dialog_open = self.file_explorer_widget.as_ref()
+        let asset_dialog_open = self
+            .file_explorer_widget
+            .as_ref()
             .and_then(|browser| browser.get_component::<EguiWidget>())
             .is_some_and(|widget| widget.asset_delete_dialog_open());
         let shortcuts_enabled = self.leave_action.is_none()
@@ -2749,13 +2880,18 @@ impl Game for EngineEditor {
             && !asset_dialog_open;
         let (save_shortcut, rename_shortcut, delete_shortcut, undo_shortcut) = ui.input(|input| {
             (
-                input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.shift
+                input.modifiers.ctrl
+                    && !input.modifiers.alt
+                    && !input.modifiers.shift
                     && input.key_pressed(egui::Key::S),
                 !input.modifiers.any() && input.key_pressed(egui::Key::F2),
-                !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command
+                !input.modifiers.ctrl
+                    && !input.modifiers.alt
+                    && !input.modifiers.command
                     && input.key_pressed(egui::Key::Delete),
                 (input.modifiers.command || input.modifiers.ctrl)
-                    && !input.modifiers.alt && !input.modifiers.shift
+                    && !input.modifiers.alt
+                    && !input.modifiers.shift
                     && input.key_pressed(egui::Key::Z),
             )
         });
@@ -2768,10 +2904,14 @@ impl Game for EngineEditor {
         if editing_shortcuts && undo_shortcut {
             self.requested_undo.set(true);
         }
-        let asset_browser_focused = self.file_explorer_widget.as_ref()
+        let asset_browser_focused = self
+            .file_explorer_widget
+            .as_ref()
             .and_then(|browser| browser.get_component::<EguiWidget>())
             .is_some_and(|widget| widget.asset_browser_has_focus());
-        if editing_shortcuts && rename_shortcut && !asset_browser_focused
+        if editing_shortcuts
+            && rename_shortcut
+            && !asset_browser_focused
             && self.selected_object.borrow().is_some()
             && let Some(inspector) = &self.inspector_widget
             && let Some(mut widget) = inspector.get_component_mut::<EguiWidget>()
@@ -2784,7 +2924,10 @@ impl Game for EngineEditor {
         {
             widget.set_component_options(component_option_names());
         }
-        let mut scene_title = self.saved_scene_path.as_deref().or_else(|| scene.source_path())
+        let mut scene_title = self
+            .saved_scene_path
+            .as_deref()
+            .or_else(|| scene.source_path())
             .and_then(|path| path.file_stem())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled Scene".to_owned());
@@ -2823,23 +2966,30 @@ impl Game for EngineEditor {
 
         let mut selected = self.selected_object.borrow().clone();
         if let Some(editor_ui) = &self.editor_ui_root {
-            self.viewport_rect = ui.add_enabled_ui(
-                self.leave_save_state.is_none() && self.pending_scene_open.is_none()
-                    && self.scene_change_in_flight.is_none() && self.undo_in_flight.is_none(),
-                |ui| scene.egui_ui_in_editor(
-                    ui,
-                    &mut selected,
-                    self.scene_tree_root.as_ref(),
-                    editor_ui,
-                    self.editor_viewport.as_ref(),
-                ),
-            ).inner;
+            self.viewport_rect = ui
+                .add_enabled_ui(
+                    self.leave_save_state.is_none()
+                        && self.pending_scene_open.is_none()
+                        && self.scene_change_in_flight.is_none()
+                        && self.undo_in_flight.is_none(),
+                    |ui| {
+                        scene.egui_ui_in_editor(
+                            ui,
+                            &mut selected,
+                            self.scene_tree_root.as_ref(),
+                            editor_ui,
+                            self.editor_viewport.as_ref(),
+                        )
+                    },
+                )
+                .inner;
         }
         if self.simulation_state.get() == SimulationState::Stopped
             && shortcuts_enabled
             && let (Some(rect), Some(camera)) = (self.viewport_rect, self.editor_camera.as_ref())
         {
-            self.transform_gizmos.show(ui.ctx(), rect, selected.as_ref(), camera);
+            self.transform_gizmos
+                .show(ui.ctx(), rect, selected.as_ref(), camera);
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.save_panel_layout(ui.ctx());
@@ -2849,7 +2999,10 @@ impl Game for EngineEditor {
         self.draw_editor_settings(ui);
         self.draw_scene_file_dialog(ui);
         if let Some(path) = self.dialog_scene_open.take() {
-            self.begin_leave(LeaveAction::Open(SceneOpenTarget::File { path, back: false }));
+            self.begin_leave(LeaveAction::Open(SceneOpenTarget::File {
+                path,
+                back: false,
+            }));
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.draw_export_dialog(ui);
@@ -2874,12 +3027,20 @@ impl Game for EngineEditor {
                 asset_focused = true;
                 widget.request_asset_delete(ui.input(|input| input.modifiers.shift));
             }
-            if !asset_focused && !ui.input(|input| input.modifiers.shift)
+            if !asset_focused
+                && !ui.input(|input| input.modifiers.shift)
                 && let Some(object) = self.selected_object.borrow().as_ref()
-                && scene.descendants().any(|candidate| candidate.is_same_object(object))
-                && !self.editor_roots.iter().any(|root| root.is_same_object(object))
+                && scene
+                    .descendants()
+                    .any(|candidate| candidate.is_same_object(object))
+                && !self
+                    .editor_roots
+                    .iter()
+                    .any(|root| root.is_same_object(object))
             {
-                self.pending_commands.borrow_mut().push(EditorCommand::DestroyObject(object.clone_handle()));
+                self.pending_commands
+                    .borrow_mut()
+                    .push(EditorCommand::DestroyObject(object.clone_handle()));
             }
         }
         self.process_scene_tree_requests(scene);
@@ -2893,8 +3054,8 @@ impl Game for EngineEditor {
             widget.commit_pending_rename();
         }
         self.process_inspector_requests(scene);
-        self.undo_interacting = ui.input(|input| input.pointer.primary_down())
-            || ui.ctx().text_edit_focused();
+        self.undo_interacting =
+            ui.input(|input| input.pointer.primary_down()) || ui.ctx().text_edit_focused();
         self.observe_undo(scene, self.undo_interacting);
         if save_requested {
             self.save_current_scene(scene);
@@ -3089,7 +3250,10 @@ mod tests {
     use engine::{EditorCommand, Game, ProjectSettings};
 
     fn undo_snapshot(value: usize) -> super::UndoSnapshot {
-        super::UndoSnapshot { serialized: value.to_string(), selection: None }
+        super::UndoSnapshot {
+            serialized: value.to_string(),
+            selection: None,
+        }
     }
 
     #[test]
@@ -3149,7 +3313,13 @@ mod tests {
         assert!(editor.scene_has_unsaved_changes(&scene));
         editor.request_undo(&scene);
         let commands = editor.take_editor_commands();
-        let [EditorCommand::UndoScene { serialized, preserved_roots }] = commands.as_slice() else {
+        let [
+            EditorCommand::UndoScene {
+                serialized,
+                preserved_roots,
+            },
+        ] = commands.as_slice()
+        else {
             panic!("expected an undo command");
         };
         let mut restored: Scene = ron::from_str(serialized).unwrap();
@@ -3163,7 +3333,10 @@ mod tests {
         editor.editor_command_result("Scene edit undone", Ok(()));
         editor.scene_changed(&restored);
         assert_eq!(restored.find_object("Original").unwrap().name(), "Original");
-        assert_eq!(editor.selected_object.borrow().as_ref().unwrap().name(), "Original");
+        assert_eq!(
+            editor.selected_object.borrow().as_ref().unwrap().name(),
+            "Original"
+        );
         assert!(editor.undo_history.entries.is_empty());
         assert!(editor.undo_history.current.is_some());
         assert!(!editor.scene_has_unsaved_changes(&restored));
@@ -3198,7 +3371,10 @@ mod tests {
         let frame = |editor: &mut EngineEditor, events| {
             let mut output = context.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
                     events,
                     ..Default::default()
                 },
@@ -3209,16 +3385,19 @@ mod tests {
         frame(&mut editor, vec![]);
         object.set_name("Changed");
         frame(&mut editor, vec![]);
-        frame(&mut editor, vec![
-            egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
-            egui::Event::Key {
-                key: egui::Key::Z,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::CTRL,
-            },
-        ]);
+        frame(
+            &mut editor,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+                egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ],
+        );
         assert!(matches!(editor.take_editor_commands().as_slice(),
             [EditorCommand::UndoScene { serialized, .. }] if serialized.contains("Original")));
     }
@@ -3228,14 +3407,19 @@ mod tests {
         let mut scene = Scene::new();
         let mut editor = EngineEditor::default();
         editor.create_editor_ui(&mut scene);
-        let button = scene.find_object("Editor Settings").expect("editor settings menu item");
+        let button = scene
+            .find_object("Editor Settings")
+            .expect("editor settings menu item");
         button.activated().emit(&());
         assert!(editor.editor_settings_open.get());
         let context = egui::Context::default();
         let mut frame = |events| {
             context.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
                     events,
                     ..Default::default()
                 },
@@ -3245,24 +3429,41 @@ mod tests {
         let mut output = frame(vec![]);
         output.textures_delta.clear();
         let mut output = frame(vec![]);
-        let has_limit = output.shapes.iter().any(|shape| matches!(
-            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Undo history size"
-        ));
-        let value = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "64" => Some(text.pos + egui::vec2(3.0, 6.0)),
-            _ => None,
-        }).expect("undo limit value");
+        let has_limit = output.shapes.iter().any(|shape| {
+            matches!(
+                &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Undo history size"
+            )
+        });
+        let value = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "64" => {
+                    Some(text.pos + egui::vec2(3.0, 6.0))
+                }
+                _ => None,
+            })
+            .expect("undo limit value");
         output.textures_delta.clear();
         assert!(has_limit);
-        let mut output = frame(vec![egui::Event::PointerMoved(value), egui::Event::PointerButton {
-            pos: value, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
-        }]);
+        let mut output = frame(vec![
+            egui::Event::PointerMoved(value),
+            egui::Event::PointerButton {
+                pos: value,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
         output.textures_delta.clear();
         let end = value + egui::vec2(120.0, 0.0);
         let mut output = frame(vec![egui::Event::PointerMoved(end)]);
         output.textures_delta.clear();
         let mut output = frame(vec![egui::Event::PointerButton {
-            pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
         }]);
         output.textures_delta.clear();
         drop(frame);
@@ -3272,7 +3473,8 @@ mod tests {
 
     #[test]
     fn scene_dirty_state_tracks_edits_saves_reverts_and_deleted_files() {
-        let path = std::env::temp_dir().join(format!("fractal-dirty-{}.fscn", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("fractal-dirty-{}.fscn", uuid::Uuid::new_v4()));
         let mut scene = Scene::new();
         let object = scene.create_object("Original");
         let mut editor = EngineEditor::default();
@@ -3291,7 +3493,8 @@ mod tests {
 
     #[test]
     fn play_mode_changes_do_not_mark_a_clean_scene_dirty() {
-        let path = std::env::temp_dir().join(format!("fractal-play-dirty-{}.fscn", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("fractal-play-dirty-{}.fscn", uuid::Uuid::new_v4()));
         let mut scene = Scene::new();
         let object = scene.create_object("Original");
         scene.save_excluding_roots(&path, &[]).unwrap();
@@ -3318,22 +3521,30 @@ mod tests {
 
     #[test]
     fn scene_tree_title_marks_unsaved_changes() {
-        let path = std::env::temp_dir().join(format!("fractal-title-{}.fscn", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("fractal-title-{}.fscn", uuid::Uuid::new_v4()));
         let mut scene = Scene::new();
         let object = scene.create_object("Object");
         let mut editor = EngineEditor::default();
         editor.create_editor_ui(&mut scene);
-        scene.save_excluding_roots(&path, &editor.editor_roots).unwrap();
+        scene
+            .save_excluding_roots(&path, &editor.editor_roots)
+            .unwrap();
         editor.saved_scene_path = Some(path.clone());
         editor.editor_scene_saved(&scene, &path);
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         let context = egui::Context::default();
         let frame = |editor: &mut EngineEditor| {
-            let mut output = context.run_ui(egui::RawInput::default(), |ui| editor.egui_ui(ui, &scene));
-            let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-                _ => None,
-            }).collect::<Vec<_>>();
+            let mut output =
+                context.run_ui(egui::RawInput::default(), |ui| editor.egui_ui(ui, &scene));
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
             output.textures_delta.clear();
             labels
         };
@@ -3347,7 +3558,8 @@ mod tests {
 
     #[test]
     fn clean_scene_closes_without_confirmation_but_dirty_settings_do_not() {
-        let path = std::env::temp_dir().join(format!("fractal-clean-{}.fscn", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("fractal-clean-{}.fscn", uuid::Uuid::new_v4()));
         let scene = Scene::new();
         scene.save_excluding_roots(&path, &[]).unwrap();
         let mut editor = EngineEditor::default();
@@ -3378,8 +3590,10 @@ mod tests {
             editor.draw_leave_dialog(ui, &scene);
             editor.finish_leave(&scene);
         });
-        let prompted = output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "Save changes before continuing?"));
+        let prompted = output.shapes.iter().any(|shape| {
+            matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "Save changes before continuing?")
+        });
         output.textures_delta.clear();
         std::fs::remove_file(path).unwrap();
         assert!(!editor.should_quit());
@@ -3396,36 +3610,73 @@ mod tests {
             *editor.selected_object.borrow_mut() = Some(object);
             let context = egui::Context::default();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
-            let mut frame = |events| context.run_ui(
-                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
-                |ui| editor.egui_ui(ui, &scene),
-            );
+            let mut frame = |events| {
+                context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| editor.egui_ui(ui, &scene),
+                )
+            };
             let mut output = frame(vec![]);
-            let position = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "engine.fscn" => Some(text.pos + egui::vec2(4.0, 6.0)),
-                _ => None,
-            }).expect("asset is visible");
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "engine.fscn" => {
+                        Some(text.pos + egui::vec2(4.0, 6.0))
+                    }
+                    _ => None,
+                })
+                .expect("asset is visible");
             output.textures_delta.clear();
             for pressed in [true, false] {
                 let mut output = frame(vec![
                     egui::Event::PointerMoved(position),
-                    egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
                 ]);
                 output.textures_delta.clear();
             }
-            let modifiers = if permanent { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
-            let mut output = frame(vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key {
-                key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers,
-            }]);
+            let modifiers = if permanent {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            };
+            let mut output = frame(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ]);
             output.textures_delta.clear();
             let mut output = frame(vec![]);
             output.textures_delta.clear();
             let mut output = frame(vec![]);
-            let title = if permanent { "Permanently Delete Assets" } else { "Move Assets to Trash" };
+            let title = if permanent {
+                "Permanently Delete Assets"
+            } else {
+                "Move Assets to Trash"
+            };
             let shown = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == title));
             output.textures_delta.clear();
             assert!(shown, "{title} was not shown");
-            assert!(!editor.take_editor_commands().iter().any(|command| matches!(command, EditorCommand::DestroyObject(_))));
+            assert!(
+                !editor
+                    .take_editor_commands()
+                    .iter()
+                    .any(|command| matches!(command, EditorCommand::DestroyObject(_)))
+            );
         }
     }
 
@@ -3439,16 +3690,27 @@ mod tests {
         editor.draft_game_settings = editor.game_settings.clone();
         editor.draft_game_settings.as_mut().unwrap().fixed_update_hz += 1;
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(egui::RawInput {
-            events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::Key {
-                key: egui::Key::S, physical_key: None, pressed: true, repeat: false,
-                modifiers: egui::Modifiers::CTRL,
-            }],
-            ..Default::default()
-        }, |ui| editor.egui_ui(ui, &scene));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+                    egui::Event::Key {
+                        key: egui::Key::S,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| editor.egui_ui(ui, &scene),
+        );
         output.textures_delta.clear();
         let commands = editor.take_editor_commands();
-        assert!(matches!(commands.as_slice(), [EditorCommand::SaveSceneExcludingRoots { path, .. }] if path == std::path::Path::new("res/current.fscn")));
+        assert!(
+            matches!(commands.as_slice(), [EditorCommand::SaveSceneExcludingRoots { path, .. }] if path == std::path::Path::new("res/current.fscn"))
+        );
     }
 
     #[test]
@@ -3460,16 +3722,33 @@ mod tests {
         *editor.selected_object.borrow_mut() = Some(object);
         let ctx = egui::Context::default();
         let mut frame = |events| {
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| editor.egui_ui(ui, &scene));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.egui_ui(ui, &scene),
+            );
             output.textures_delta.clear();
         };
-        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
         frame(vec![]);
         frame(vec![key(egui::Key::F2)]);
-        frame(vec![key(egui::Key::Delete), egui::Event::Text("New name".into())]);
+        frame(vec![
+            key(egui::Key::Delete),
+            egui::Event::Text("New name".into()),
+        ]);
         frame(vec![key(egui::Key::Enter)]);
         let commands = editor.take_editor_commands();
-        assert!(matches!(commands.as_slice(), [EditorCommand::RenameObject { name, .. }] if name == "New name"));
+        assert!(
+            matches!(commands.as_slice(), [EditorCommand::RenameObject { name, .. }] if name == "New name")
+        );
     }
 
     #[test]
@@ -3480,13 +3759,19 @@ mod tests {
         editor.create_editor_ui(&mut scene);
         *editor.selected_object.borrow_mut() = Some(object.clone_handle());
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(egui::RawInput {
-            events: vec![egui::Event::Key {
-                key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        }, |ui| editor.egui_ui(ui, &scene));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| editor.egui_ui(ui, &scene),
+        );
         output.textures_delta.clear();
         assert!(matches!(editor.take_editor_commands().as_slice(),
             [EditorCommand::DestroyObject(target)] if target.is_same_object(&object)));
@@ -3502,15 +3787,34 @@ mod tests {
         *editor.selected_object.borrow_mut() = Some(object);
         let ctx = egui::Context::default();
         let mut frame = |events| {
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| editor.egui_ui(ui, &scene));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.egui_ui(ui, &scene),
+            );
             output.textures_delta.clear();
         };
         frame(vec![]);
-        frame(vec![egui::Event::Key { key: egui::Key::F2, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
-        frame(vec![egui::Event::Text("New".into())]);
-        frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::Key {
-            key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL,
+        frame(vec![egui::Event::Key {
+            key: egui::Key::F2,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
         }]);
+        frame(vec![egui::Event::Text("New".into())]);
+        frame(vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+            egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ]);
         assert!(matches!(editor.take_editor_commands().as_slice(),
             [EditorCommand::RenameObject { name, .. }, EditorCommand::SaveSceneExcludingRoots { .. }] if name == "New"));
     }
@@ -3560,43 +3864,99 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn editor_options_survive_reopening_and_restore_render_modes() {
-        let project = std::env::temp_dir().join(format!("fractal-options-{}", uuid::Uuid::new_v4()));
+        let project =
+            std::env::temp_dir().join(format!("fractal-options-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&project).unwrap();
         let mut scene = Scene::new();
-        let mut editor = EngineEditor { project_root: project.clone(), ..Default::default() };
+        let mut editor = EngineEditor {
+            project_root: project.clone(),
+            ..Default::default()
+        };
         editor.create_editor_ui(&mut scene);
         editor.initialize_editor_options();
         let gizmo = ron::from_str("(tool: Scale, space: World, snap: true, move_snap: 2.0, rotate_snap: 30.0, scale_snap: 0.25)").unwrap();
         editor.transform_gizmos.apply_settings(&gizmo);
         editor.editor_camera_speed = 23.0;
         editor.undo_history.set_limit(256);
-        editor.render_options = super::EditorRenderOptions { wireframe: true, colliders: true, overlay: false, gizmos: false };
+        editor.render_options = super::EditorRenderOptions {
+            wireframe: true,
+            colliders: true,
+            overlay: false,
+            gizmos: false,
+        };
         editor.export_target = super::project_export::ExportTarget::Windows;
-        editor.file_explorer_widget.as_ref().unwrap().get_component_mut::<EguiWidget>().unwrap().set_asset_filter(super::AssetFilter::Scripts);
-        editor.console_widget.as_ref().unwrap().get_component_mut::<EguiWidget>().unwrap().set_console_collapsed(true);
+        editor
+            .file_explorer_widget
+            .as_ref()
+            .unwrap()
+            .get_component_mut::<EguiWidget>()
+            .unwrap()
+            .set_asset_filter(super::AssetFilter::Scripts);
+        editor
+            .console_widget
+            .as_ref()
+            .unwrap()
+            .get_component_mut::<EguiWidget>()
+            .unwrap()
+            .set_console_collapsed(true);
         let context = egui::Context::default();
-        let mut output = context.run_ui(egui::RawInput::default(), |_| editor.save_editor_options(&context));
+        let mut output = context.run_ui(egui::RawInput::default(), |_| {
+            editor.save_editor_options(&context)
+        });
         output.textures_delta.clear();
 
         let mut reopened_scene = Scene::new();
-        let mut reopened = EngineEditor { project_root: project.clone(), ..Default::default() };
+        let mut reopened = EngineEditor {
+            project_root: project.clone(),
+            ..Default::default()
+        };
         reopened.create_editor_ui(&mut reopened_scene);
         reopened.initialize_editor_options();
         assert_eq!(reopened.transform_gizmos.settings(), gizmo);
         assert_eq!(reopened.editor_camera_speed, 23.0);
         assert_eq!(reopened.undo_history.limit, 256);
-        assert_eq!(reopened.export_target, super::project_export::ExportTarget::Windows);
-        assert_eq!(reopened.file_explorer_widget.as_ref().unwrap().get_component::<EguiWidget>().unwrap().asset_filter(), super::AssetFilter::Scripts);
-        assert!(reopened.console_widget.as_ref().unwrap().get_component::<EguiWidget>().unwrap().console_collapsed());
-        reopened.update(&reopened_scene, &engine::core::input::Input::default(), std::time::Duration::ZERO, &engine::FrameDiagnostics {
-            wireframe_overlay_enabled: true, gizmos_enabled: true, ..Default::default()
-        });
-        assert!(matches!(reopened.take_editor_commands().as_slice(), [
-            EditorCommand::ToggleRenderMode(super::RenderMode::WireframeOverlay),
-            EditorCommand::ToggleRenderMode(super::RenderMode::Gizmos),
-            EditorCommand::ToggleRenderMode(super::RenderMode::Wireframe),
-            EditorCommand::ToggleRenderMode(super::RenderMode::ColliderView),
-        ]));
+        assert_eq!(
+            reopened.export_target,
+            super::project_export::ExportTarget::Windows
+        );
+        assert_eq!(
+            reopened
+                .file_explorer_widget
+                .as_ref()
+                .unwrap()
+                .get_component::<EguiWidget>()
+                .unwrap()
+                .asset_filter(),
+            super::AssetFilter::Scripts
+        );
+        assert!(
+            reopened
+                .console_widget
+                .as_ref()
+                .unwrap()
+                .get_component::<EguiWidget>()
+                .unwrap()
+                .console_collapsed()
+        );
+        reopened.update(
+            &reopened_scene,
+            &engine::core::input::Input::default(),
+            std::time::Duration::ZERO,
+            &engine::FrameDiagnostics {
+                wireframe_overlay_enabled: true,
+                gizmos_enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            reopened.take_editor_commands().as_slice(),
+            [
+                EditorCommand::ToggleRenderMode(super::RenderMode::WireframeOverlay),
+                EditorCommand::ToggleRenderMode(super::RenderMode::Gizmos),
+                EditorCommand::ToggleRenderMode(super::RenderMode::Wireframe),
+                EditorCommand::ToggleRenderMode(super::RenderMode::ColliderView),
+            ]
+        ));
         std::fs::remove_file(project.join(".fractal/editor-options.ron")).unwrap();
         std::fs::remove_dir(project.join(".fractal")).unwrap();
         std::fs::remove_dir(project).unwrap();
@@ -3607,14 +3967,21 @@ mod tests {
         let mut editor = EngineEditor::default();
         let (_sender, receiver) = std::sync::mpsc::channel();
         editor.build_receiver = Some(receiver);
-        editor.startup_scene_load_failed(anyhow::anyhow!("script is not loaded")).unwrap();
+        editor
+            .startup_scene_load_failed(anyhow::anyhow!("script is not loaded"))
+            .unwrap();
         let mut settings = ProjectSettings::for_game::<EngineEditor>();
         settings.startup_scene = super::StartupScene::File("res/main.fscn".into());
         editor.project_settings_changed(&settings);
-        let pending = editor.pending_scene_open.take().expect("main scene queued after build");
+        let pending = editor
+            .pending_scene_open
+            .take()
+            .expect("main scene queued after build");
         editor.finish_loaded_build(&Scene::new(), Some(pending), false, 1);
         assert!(editor.scene_history.is_empty());
-        assert!(matches!(editor.take_editor_commands().as_slice(), [EditorCommand::LoadScene { path, .. }] if path == std::path::Path::new("res/main.fscn")));
+        assert!(
+            matches!(editor.take_editor_commands().as_slice(), [EditorCommand::LoadScene { path, .. }] if path == std::path::Path::new("res/main.fscn"))
+        );
         assert!(editor.scene_change_in_flight.unwrap().previous.is_none());
     }
 
@@ -3762,7 +4129,10 @@ mod tests {
         let mut editor = EngineEditor::default();
         editor.simulation_state.set(super::SimulationState::Running);
         assert!(!editor.request_close());
-        assert_eq!(editor.simulation_state.get(), super::SimulationState::Paused);
+        assert_eq!(
+            editor.simulation_state.get(),
+            super::SimulationState::Paused
+        );
         assert!(matches!(
             editor.leave_action,
             Some(super::LeaveAction::Project(super::ProjectAction::Quit))
@@ -3780,7 +4150,8 @@ mod tests {
             context.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO, egui::vec2(800.0, 600.0),
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
                     )),
                     events,
                     ..Default::default()
@@ -3794,17 +4165,28 @@ mod tests {
         let save = dialog_text_position(&output, "Save and continue");
         output.textures_delta.clear();
         for pressed in [true, false] {
-            let mut output = frame(&mut editor, vec![
-                egui::Event::PointerMoved(save),
-                egui::Event::PointerButton {
-                    pos: save, button: egui::PointerButton::Primary, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
+            let mut output = frame(
+                &mut editor,
+                vec![
+                    egui::Event::PointerMoved(save),
+                    egui::Event::PointerButton {
+                        pos: save,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
             output.textures_delta.clear();
         }
-        assert!(matches!(editor.leave_save_state, Some(super::LeaveSaveState::ChoosingPath)));
-        assert!(matches!(editor.scene_file_action.get(), Some(super::SceneFileAction::Save)));
+        assert!(matches!(
+            editor.leave_save_state,
+            Some(super::LeaveSaveState::ChoosingPath)
+        ));
+        assert!(matches!(
+            editor.scene_file_action.get(),
+            Some(super::SceneFileAction::Save)
+        ));
         assert!(!editor.should_quit());
     }
 
@@ -3914,7 +4296,8 @@ mod tests {
 
     #[test]
     fn object_scene_dialog_validates_extension_and_confirms_overwrite() {
-        let path = std::env::temp_dir().join(format!("fractal-dialog-{}.fscn", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("fractal-dialog-{}.fscn", uuid::Uuid::new_v4()));
         std::fs::write(&path, "original").unwrap();
         let mut scene = Scene::new();
         let object = scene.create_object("Object");
@@ -3923,7 +4306,9 @@ mod tests {
             scene_save_object: Some(object),
             ..EngineEditor::default()
         };
-        editor.scene_file_action.set(Some(SceneFileAction::SaveObject));
+        editor
+            .scene_file_action
+            .set(Some(SceneFileAction::SaveObject));
         let context = egui::Context::default();
         let mut output = dialog_frame(&context, &mut editor, Vec::new(), false);
         output.textures_delta.clear();
@@ -4145,7 +4530,8 @@ mod tests {
 
     #[test]
     fn discarding_before_open_keeps_only_the_saved_previous_scene() {
-        let path = std::env::temp_dir().join(format!("fractal-previous-{}.fscn", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("fractal-previous-{}.fscn", uuid::Uuid::new_v4()));
         let mut saved = Scene::new();
         saved.create_object("Saved object");
         std::fs::write(&path, ron::ser::to_string(&saved).unwrap()).unwrap();

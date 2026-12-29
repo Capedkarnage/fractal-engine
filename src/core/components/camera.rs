@@ -180,12 +180,10 @@ impl Component for Camera {
 
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         let camera_ptr: *mut Camera = self;
-        vec![
-            ComponentField::custom("Projection", move |ui| {
-                let camera = unsafe { &mut *camera_ptr };
-                crate::core::components::ui::component_properties::draw_camera(ui, camera, 0);
-            }),
-        ]
+        vec![ComponentField::custom("Projection", move |ui| {
+            let camera = unsafe { &mut *camera_ptr };
+            crate::core::components::ui::component_properties::draw_camera(ui, camera, 0);
+        })]
     }
 }
 

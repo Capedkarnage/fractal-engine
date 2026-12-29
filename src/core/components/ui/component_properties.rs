@@ -281,7 +281,8 @@ pub(crate) fn draw_object_picker(
                         next = Some(option.reference.clone());
                     }
                 }
-            }).response;
+            })
+            .response;
         if response.dnd_hover_payload::<usize>().is_some()
             && let Some(identity) = response.dnd_release_payload::<usize>()
             && let Some(option) = options.iter().find(|option| {
@@ -1685,33 +1686,56 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0));
         let mut frame = |events| {
             let mut output = context.run_ui(
-                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
                 |ui| {
                     ui.add(egui::Button::new("Drag Display").sense(egui::Sense::drag()))
                         .dnd_set_drag_payload(display.identity());
                     ui.add(egui::Button::new("Drag Other").sense(egui::Sense::drag()))
                         .dnd_set_drag_payload(other.identity());
-                    draw_object_picker(ui, "Target", &mut value, true, &owner_ref, &object_picker_options(&scene));
+                    draw_object_picker(
+                        ui,
+                        "Target",
+                        &mut value,
+                        true,
+                        &owner_ref,
+                        &object_picker_options(&scene),
+                    );
                 },
             );
             output.textures_delta.clear();
             output
         };
         let find = |output: &egui::FullOutput, label: &str| {
-            output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + egui::vec2(4.0, 5.0)),
-                _ => None,
-            }).unwrap()
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + egui::vec2(4.0, 5.0))
+                    }
+                    _ => None,
+                })
+                .unwrap()
         };
         let output = frame(Vec::new());
         let display_pos = find(&output, "Drag Display");
         let other_pos = find(&output, "Drag Other");
         let target_pos = find(&output, "None");
         let button = |pos, pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
         };
         for source in [other_pos, display_pos] {
-            frame(vec![egui::Event::PointerMoved(source), button(source, true)]);
+            frame(vec![
+                egui::Event::PointerMoved(source),
+                button(source, true),
+            ]);
             frame(vec![egui::Event::PointerMoved(target_pos)]);
             let output = frame(vec![button(target_pos, false)]);
             if source == other_pos {
