@@ -6,7 +6,7 @@ Fractal Engine uses a multi-license structure designed to keep the engine and ed
 | :--- | :--- | :--- |
 | **Editor** | **GPLv3** (`LICENSE`) | Any modified or redistributed versions of the Fractal Editor must remain open-source under GPLv3. The editor is not included in exported games. |
 | **Engine Runtime & In-Game UI** | **MPL-2.0** (`LICENSE-RUNTIME`) | Any modifications to Fractal's runtime files must remain open-source under MPL-2.0. You may freely bundle and compile the runtime into commercial, closed-source games. |
-| **Script Library & Build Glue** (`script-library/`, `src/build.rs`) | **MIT** (`script-library/LICENSE`) | Permissively licensed so your game scripts (`res/*.rs`) and compiled script libraries (`fractal-user-scripts`) carry zero copyleft restrictions. |
+| **Script Library & Build Glue** | **MIT** (`script-library/LICENSE`) | Permissively licensed so your game scripts (`res/*.rs`) and compiled script libraries (`fractal-user-scripts`) carry zero copyleft restrictions. |
 
 ### Your Games Are 100% Yours
 
