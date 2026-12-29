@@ -1775,11 +1775,6 @@ impl EngineEditor {
                 Err(error) => self.set_status(format!("Could not start project build: {error}")),
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = play_after_build;
-            self.set_status("Project builds are unavailable in the browser.");
-        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

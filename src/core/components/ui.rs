@@ -2494,9 +2494,14 @@ fn draw_console(
             }
             for line in lines {
                 let color = match console_level(line) {
-                    ConsoleLevel::Info => egui::Color32::LIGHT_BLUE,
+                    ConsoleLevel::Info => egui::Color32::WHITE,
                     ConsoleLevel::Warning => egui::Color32::YELLOW,
                     ConsoleLevel::Error => egui::Color32::LIGHT_RED,
+                    ConsoleLevel::Compile => egui::Color32::ORANGE,
+                    ConsoleLevel::Running => egui::Color32::GREEN,
+                    ConsoleLevel::Success => egui::Color32::PURPLE,
+                    ConsoleLevel::EngineAction => egui::Color32::MAGENTA,
+                    ConsoleLevel::Explanation => egui::Color32::LIGHT_BLUE,
                 };
                 ui.label(egui::RichText::new(line).monospace().color(color));
             }
@@ -2509,19 +2514,36 @@ enum ConsoleLevel {
     Info,
     Warning,
     Error,
+    Running,
+    Compile,
+    Success,
+    EngineAction,
+    Explanation,
 }
 
 fn console_level(line: &str) -> ConsoleLevel {
     let line = line.trim().to_ascii_lowercase();
-    if line.starts_with("error")
-        || line.contains("error:")
-        || line.contains("failed")
-        || line.contains("cannot ")
-        || line.contains("could not ")
+    let lower = line.to_lowercase();
+    if lower.starts_with("error")
+        || lower.contains("error:")
+        || lower.contains("failed")
+        || lower.contains("cannot ")
+        || lower.contains("could not ")
     {
         ConsoleLevel::Error
-    } else if line.starts_with("warning") || line.contains("warning:") {
+    } else if lower.starts_with("warning") || lower.contains("warning:") {
         ConsoleLevel::Warning
+    } else if lower.starts_with("compiling") || lower.starts_with("finished") || lower.starts_with("building") || lower.starts_with("validating") {
+        ConsoleLevel::Compile
+    } else if lower.starts_with("running") {
+        ConsoleLevel::Running
+    } else if lower.contains("build succeeded") {
+        ConsoleLevel::Success
+    } else if lower.contains("loaded scene") || lower == ("caching the compiled project scripts.") {
+        ConsoleLevel::EngineAction
+    } else if lower.starts_with("|") || lower.starts_with("-->") || lower.starts_with("=") || lower.starts_with("help:") || lower.starts_with(" |") 
+    || (lower.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start().starts_with('|') && lower.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+        ConsoleLevel::Explanation
     } else {
         ConsoleLevel::Info
     }
@@ -2534,6 +2556,7 @@ fn console_counts(lines: &[String]) -> (usize, usize, usize) {
             ConsoleLevel::Info => counts.0 += 1,
             ConsoleLevel::Warning => counts.1 += 1,
             ConsoleLevel::Error => counts.2 += 1,
+            _ => {}
         }
     }
     counts
