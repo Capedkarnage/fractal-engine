@@ -409,20 +409,32 @@ impl ObjectReference {
             .iter()
             .filter_map(ObjectWeak::upgrade)
             .collect();
-        let owner_scope = Self::from_object(owner).prefab_scope;
-        let mut relative_scope = owner_scope;
-        relative_scope.extend(self.prefab_scope.iter().cloned());
+        let outer_scope = Self::from_object(owner).prefab_scope;
+        let mut inner_scope = outer_scope.clone();
+        if owner.inner.borrow().prefab_root_id.is_some() {
+            inner_scope.push(owner.inner.borrow().id.clone());
+        }
+        let relative = [outer_scope, inner_scope].map(|mut scope| {
+            scope.extend(self.prefab_scope.iter().cloned());
+            scope
+        });
         let mut global_match = None;
         for root in roots {
             for candidate in std::iter::once(root.clone()).chain(root.descendants()) {
                 let reference = Self::from_object(&candidate);
+                let mut scope = reference.prefab_scope;
                 if reference.id != self.id {
-                    continue;
+                    // The instance also answers to the ID of the root it absorbed.
+                    let inner = candidate.inner.borrow();
+                    if inner.prefab_root_id.as_ref() != Some(&self.id) {
+                        continue;
+                    }
+                    scope.push(inner.id.clone());
                 }
-                if reference.prefab_scope == relative_scope {
+                if relative.contains(&scope) {
                     return Some(candidate);
                 }
-                if reference.prefab_scope == self.prefab_scope {
+                if scope == self.prefab_scope {
                     global_match = Some(candidate);
                 }
             }
@@ -457,6 +469,9 @@ struct ObjectInner {
     touched: Signal<Object>,
     touch_ended: Signal<Object>,
     activated: Signal<()>,
+    prefab_root_id: Option<String>,
+    prefab_baseline: HashMap<ComponentType, String>,
+    removed_components: HashSet<String>,
 }
 
 struct ComponentUpdateGuard {
@@ -518,6 +533,9 @@ impl Object {
             touched: Signal::default(),
             touch_ended: Signal::default(),
             activated: Signal::default(),
+            prefab_root_id: None,
+            prefab_baseline: HashMap::new(),
+            removed_components: HashSet::new(),
         }));
 
         Object { inner }
@@ -1063,6 +1081,25 @@ impl Scene {
         if !self.descendants().any(|object| object.is_same_object(instance)) {
             return Err("Scene instance is not in this scene".to_owned());
         }
+
+        let merged = {
+            let inner = instance.inner.borrow();
+            inner.prefab_loaded && inner.prefab_root_id.is_some()
+        };
+        if merged {
+            let id = instance.inner.borrow().id.clone();
+            for child in instance.children() {
+                child.inner.borrow_mut().local_scopes.insert(0, id.clone());
+            }
+            let mut inner = instance.inner.borrow_mut();
+            inner.prefab_path = None;
+            inner.prefab_loaded = false;
+            inner.prefab_baseline.clear();
+            inner.removed_components.clear();
+            drop(inner);
+            return Ok(vec![instance.clone_handle()]);
+        }
+
         let (children, scopes) = {
             let inner = instance.inner.borrow();
             if inner.prefab_path.is_none() || !inner.prefab_loaded {
@@ -1668,11 +1705,16 @@ impl Scene {
             nested_ancestors.push(resolved_path.clone());
 
             let mut imported_roots = Vec::new();
+            let single_root = data.children.len() == 1;
             for (index, mut object_data) in data.children.into_iter().enumerate() {
                 assign_legacy_prefab_ids(&mut object_data, &index.to_string());
                 let root = append_object_data(&mut instance, object_data);
                 assign_source_path_to_tree(&root, &resolved_path);
-                imported_roots.push(root);
+                if single_root && root.prefab_path().is_none() {
+                    imported_roots.extend(absorb_prefab_root(&instance, root)?);
+                } else {
+                    imported_roots.push(root);
+                }
             }
             instance.set_prefab_loaded(true);
 
@@ -1897,7 +1939,35 @@ impl Serialize for Object {
             inner.children.as_slice()
         };
         state.serialize_field("children", children)?;
-        state.serialize_field("components", &inner.components)?;
+        let removed = if inner.prefab_loaded {
+            inner
+                .prefab_baseline
+                .keys()
+                .filter(|kind| !inner.components.iter().any(|c| c.component_type() == **kind))
+                .map(|kind| kind.name().to_owned())
+                .collect()
+        } else {
+            inner.removed_components.iter().cloned().collect::<Vec<_>>()
+        };
+        let overrides = PrefabOverrides {
+            removed,
+            // Only an instance made local needs its old root ID saved.
+            root_id: inner.prefab_path.is_none().then(|| inner.prefab_root_id.clone()).flatten(),
+        };
+        let mut components: Vec<&dyn Component> = inner
+            .components
+            .iter()
+            .filter(|c| {
+                inner.prefab_baseline.get(&c.component_type()).is_none_or(|original| {
+                    ron::ser::to_string(c).ok().as_ref() != Some(original)
+                })
+            })
+            .map(|c| c.as_ref())
+            .collect();
+        if !overrides.removed.is_empty() || overrides.root_id.is_some() {
+            components.push(&overrides);
+        }
+        state.serialize_field("components", &components)?;
         state.serialize_field("prefab_path", &inner.prefab_path)?;
         state.end()
     }
@@ -1906,6 +1976,46 @@ impl Serialize for Object {
 #[derive(Serialize, Deserialize)]
 struct LegacySceneInstance {
     scene_path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PrefabOverrides {
+    removed: Vec<String>,
+    root_id: Option<String>,
+}
+
+#[typetag::serde(name = "engine.prefab_overrides")]
+impl Component for PrefabOverrides {
+    fn as_any(&self) -> &dyn Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn Any { self }
+}
+
+fn absorb_prefab_root(instance: &Object, root: Object) -> Result<Vec<Object>, anyhow::Error> {
+    let (root_id, components, children) = {
+        let mut inner = root.inner.borrow_mut();
+        (
+            inner.id.clone(),
+            std::mem::take(&mut inner.components),
+            std::mem::take(&mut inner.children),
+        )
+    };
+    root.destroy();
+    for child in &children {
+        child.inner.borrow_mut().parent = Some(Rc::downgrade(&instance.inner));
+    }
+
+    let mut inner = instance.inner.borrow_mut();
+    inner.prefab_root_id = Some(root_id);
+    for component in components {
+        let kind = component.component_type();
+        inner.prefab_baseline.insert(kind, ron::ser::to_string(&component)?);
+        let overridden = inner.components.iter().any(|c| c.component_type() == kind);
+        if !overridden && !inner.removed_components.contains(kind.name()) {
+            inner.components.push(component);
+        }
+    }
+    inner.children.extend(children.iter().cloned());
+    Ok(children)
 }
 
 #[typetag::serde(name = "engine.scene_instance")]
@@ -1960,6 +2070,10 @@ fn object_from_data(
     for component in components {
         if let Some(legacy) = component.as_any().downcast_ref::<LegacySceneInstance>() {
             prefab_path.get_or_insert_with(|| legacy.scene_path.clone());
+        } else if let Some(overrides) = component.as_any().downcast_ref::<PrefabOverrides>() {
+            let mut inner = object.inner.borrow_mut();
+            inner.removed_components = overrides.removed.iter().cloned().collect();
+            inner.prefab_root_id = overrides.root_id.clone();
         } else {
             object.inner.borrow_mut().components.push(component);
         }
