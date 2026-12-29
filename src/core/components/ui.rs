@@ -1,4 +1,4 @@
-use egui::{Ui};
+use egui::Ui;
 use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
@@ -8,8 +8,8 @@ use std::{
     rc::Rc,
 };
 
-use crate::{core::scene::Scene, theme::LIGHTACCENT};
 use crate::core::scene::{Component, ComponentField, Object};
+use crate::{core::scene::Scene, theme::LIGHTACCENT};
 
 mod asset_deletion;
 pub(crate) mod component_properties;
