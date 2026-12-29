@@ -13,24 +13,13 @@ use cgmath::{Euler, InnerSpace, Matrix, Matrix3, Matrix4, Quaternion, Rad, Squar
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::core::{
+use crate::{core::{
     components::{
-        camera::{Camera, CameraMode},
-        light::{Light, LightType},
-        material::MaterialShader,
-        material::{BlendMode, CullMode, Material as MaterialSettings},
-        mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
-        sprite2d::Sprite2D,
-        ui::{
+        camera::{Camera, CameraMode}, light::{Light, LightType}, material::{BlendMode, CullMode, Material as MaterialSettings, MaterialShader}, mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape}, sprite2d::Sprite2D, ui::{
             EguiWidget, EguiWidgetKind, ViewportUiFrame, set_viewport_ui_frame, viewport_ui_frame,
-        },
-        viewport::{EditorGizmoViewport, Viewport, ViewportScene},
-        world_environment::{ToneMapping, WorldEnvironment},
-    },
-    physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
-    scene::{Object, Scene},
-    transform::{ChunkPosition3D, Transform2D, Transform3D},
-};
+        }, viewport::{EditorGizmoViewport, Viewport, ViewportScene}, world_environment::{ToneMapping, WorldEnvironment},
+    }, physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D}, scene::{Object, Scene}, transform::{ChunkPosition3D, Transform2D, Transform3D},
+}};
 
 use super::{
     anti_aliasing::AntiAliasing,
@@ -1510,22 +1499,6 @@ impl Renderer {
                     .then_some([self.config.width.max(1), self.config.height.max(1)]),
             },
         );
-    }
-
-    pub fn render(&mut self, scene: &Scene) -> Result<()> {
-        let context = egui::Context::default();
-        self.prepare_viewport_ui(scene, &context);
-        let output = context.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(self.config.width as f32, self.config.height as f32),
-                )),
-                ..Default::default()
-            },
-            |ui| scene.egui_ui(ui),
-        );
-        self.render_with_egui(scene, &context, output)
     }
 
     pub fn render_with_egui(

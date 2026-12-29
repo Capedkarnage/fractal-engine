@@ -1,5 +1,6 @@
 pub mod core;
 pub mod game;
+pub mod theme;
 pub use egui;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -36,6 +37,8 @@ pub use game::{
     EditorCommand, EditorObjectKind, FrameDiagnostics, Game, ProjectSettings, RenderMode,
     SimulationState, StartupScene, WindowCommand, WindowMode, WindowSettings,
 };
+
+use crate::theme::{DARKACCENT, LIGHTACCENT};
 
 pub struct Engine;
 
@@ -169,6 +172,14 @@ impl<G: Game> State<G> {
         let mut renderer = Renderer::new(window.clone()).await?;
         let egui_context = egui::Context::default();
         egui_context.set_visuals(egui::Visuals::dark());
+
+        egui_context.global_style_mut(|style| {
+            style.visuals.selection.bg_fill = DARKACCENT;
+            style.visuals.selection.stroke = egui::Stroke::new(1.0, LIGHTACCENT);
+            style.visuals.widgets.active.weak_bg_fill = DARKACCENT;
+            style.visuals.widgets.active.bg_fill = DARKACCENT;
+        });
+
         let egui_state = egui_winit::State::new(
             egui_context.clone(),
             egui::ViewportId::ROOT,

@@ -1,4 +1,4 @@
-use egui::Ui;
+use egui::{Ui};
 use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use crate::core::scene::Scene;
+use crate::{core::scene::Scene, theme::LIGHTACCENT};
 use crate::core::scene::{Component, ComponentField, Object};
 
 mod asset_deletion;
@@ -1783,7 +1783,7 @@ fn draw_tree_object(
                         .as_ref()
                         .is_some_and(|item| object.is_same_object(item)),
                     egui::RichText::new(object.name()).color(if linked {
-                        egui::Color32::LIGHT_BLUE
+                        LIGHTACCENT
                     } else if selected
                         .as_ref()
                         .is_some_and(|item| object.is_same_object(item))
