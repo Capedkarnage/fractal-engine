@@ -384,6 +384,10 @@ pub(crate) fn draw_camera(ui: &mut Ui, camera: &mut Camera, id: usize) {
         camera.set_aspect_ratio(aspect);
     }
     if mode == CameraMode::ThreeD {
+        let mut fov = camera.fov_x_degrees();
+        if draw_scalar(ui, "Horizontal FOV (°)", &mut fov, Some(1.0..=179.0)) {
+            camera.set_fov_x_degrees(fov);
+        }
         let mut fov = camera.fov_y_degrees();
         if draw_scalar(ui, "Vertical FOV (°)", &mut fov, Some(1.0..=179.0)) {
             camera.set_fov_y_degrees(fov);

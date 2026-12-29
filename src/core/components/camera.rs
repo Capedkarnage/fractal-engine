@@ -63,6 +63,27 @@ impl Camera {
         }
     }
 
+    /// Horizontal FOV in degrees derived from `fov_y_degrees` and `aspect_ratio`.
+    pub fn fov_x_degrees(&self) -> f32 {
+        let aspect = self.valid_aspect_ratio();
+        let half_y = self.fov_y_degrees.to_radians() * 0.5;
+        (2.0 * (half_y.tan() * aspect).atan())
+            .to_degrees()
+            .clamp(1.0, 179.0)
+    }
+
+    /// Updates `fov_y_degrees` so horizontal FOV matches `fov_x_degrees` for the current aspect ratio.
+    pub fn set_fov_x_degrees(&mut self, fov_x_degrees: f32) {
+        if !fov_x_degrees.is_finite() {
+            return;
+        }
+        let aspect = self.valid_aspect_ratio();
+        let clamped_x = fov_x_degrees.clamp(1.0, 179.0);
+        let half_x = clamped_x.to_radians() * 0.5;
+        let fov_y = (2.0 * (half_x.tan() / aspect).atan()).to_degrees();
+        self.set_fov_y_degrees(fov_y);
+    }
+
     /// Returns the vertical world-space span of a 2D orthographic camera.
     pub fn orthographic_size(&self) -> f32 {
         if self.orthographic_size.is_finite() && self.orthographic_size > 0.0 {
@@ -108,6 +129,14 @@ impl Camera {
         }
     }
 
+    fn valid_aspect_ratio(&self) -> f32 {
+        if self.aspect_ratio.is_finite() && self.aspect_ratio > 0.0 {
+            self.aspect_ratio
+        } else {
+            16.0 / 9.0
+        }
+    }
+
     fn new_with_mode(aspect_ratio: f32, mode: CameraMode) -> Self {
         Self {
             mode,
@@ -150,9 +179,13 @@ impl Component for Camera {
     }
 
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
-        vec![ComponentField::custom("Projection", |ui| {
-            crate::core::components::ui::component_properties::draw_camera(ui, self, 0);
-        })]
+        let camera_ptr: *mut Camera = self;
+        vec![
+            ComponentField::custom("Projection", move |ui| {
+                let camera = unsafe { &mut *camera_ptr };
+                crate::core::components::ui::component_properties::draw_camera(ui, camera, 0);
+            }),
+        ]
     }
 }
 
@@ -172,6 +205,14 @@ mod tests {
         assert!(camera.near() > 0.0);
         assert!(camera.far() > camera.near());
         assert_eq!(camera.aspect_ratio(), 16.0 / 9.0);
+
+        let original_y = camera.fov_y_degrees();
+        let fov_x = camera.fov_x_degrees();
+        camera.set_fov_x_degrees(fov_x);
+        assert!((camera.fov_y_degrees() - original_y).abs() < 0.01);
+
+        camera.set_fov_x_degrees(110.0);
+        assert!((camera.fov_x_degrees() - 110.0).abs() < 0.05);
 
         camera.set_mode(CameraMode::TwoD);
         camera.set_orthographic_size(4.0);
