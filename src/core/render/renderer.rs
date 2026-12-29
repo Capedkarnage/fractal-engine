@@ -4050,46 +4050,68 @@ fn create_gizmo_models(
         Ok(Rc::new(model))
     }
 
-    let corners = [
+    let push_neg_z_arrow = |positions: &mut Vec<[f32; 3]>,
+                            indices: &mut Vec<u32>,
+                            shaft_len: f32,
+                            tip_len: f32,
+                            head_radius: f32| {
+        let base = positions.len() as u32;
+        positions.extend_from_slice(&[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -(shaft_len + tip_len)],
+            [head_radius, 0.0, -shaft_len],
+            [-head_radius, 0.0, -shaft_len],
+            [0.0, head_radius, -shaft_len],
+            [0.0, -head_radius, -shaft_len],
+        ]);
+        indices.extend_from_slice(&[
+            base, base + 1,
+            base + 1, base + 2,
+            base + 1, base + 3,
+            base + 1, base + 4,
+            base + 1, base + 5,
+        ]);
+    };
+
+    // Perspective frustum + -Z position arrow.
+    let mut persp_positions = vec![
         [-1.0, -1.0, -1.0],
         [1.0, -1.0, -1.0],
         [1.0, 1.0, -1.0],
         [-1.0, 1.0, -1.0],
         [0.0, 0.0, 0.0],
     ];
-    let perspective = line_model(
-        device,
-        queue,
-        layout,
-        &corners,
-        &[0, 1, 1, 2, 2, 3, 3, 0, 4, 0, 4, 1, 4, 2, 4, 3],
-    )?;
-    let orthographic = line_model(
-        device,
-        queue,
-        layout,
-        &[
-            [-1.0, -1.0, 0.0],
-            [1.0, -1.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [-1.0, 1.0, 0.0],
-        ],
-        &[0, 1, 1, 2, 2, 3, 3, 0],
-    )?;
-    let light = line_model(
-        device,
-        queue,
-        layout,
-        &[
-            [-0.3, 0.0, 0.0],
-            [0.3, 0.0, 0.0],
-            [0.0, -0.3, 0.0],
-            [0.0, 0.3, 0.0],
-            [0.0, 0.0, -0.3],
-            [0.0, 0.0, 0.3],
-        ],
-        &[0, 1, 2, 3, 4, 5],
-    )?;
+    let mut persp_indices = vec![
+        0, 1, 1, 2, 2, 3, 3, 0,
+        4, 0, 4, 1, 4, 2, 4, 3,
+    ];
+    push_neg_z_arrow(&mut persp_positions, &mut persp_indices, 0.75, 0.18, 0.08);
+    let perspective = line_model(device, queue, layout, &persp_positions, &persp_indices)?;
+
+    // Orthographic frame + -Z position arrow.
+    let mut ortho_positions = vec![
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let mut ortho_indices = vec![0, 1, 1, 2, 2, 3, 3, 0];
+    push_neg_z_arrow(&mut ortho_positions, &mut ortho_indices, 0.75, 0.18, 0.08);
+    let orthographic = line_model(device, queue, layout, &ortho_positions, &ortho_indices)?;
+
+    // Light hub + -Z direction arrow.
+    let mut light_positions = vec![
+        [-0.3, 0.0, 0.0],
+        [0.3, 0.0, 0.0],
+        [0.0, -0.3, 0.0],
+        [0.0, 0.3, 0.0],
+        [0.0, 0.0, -0.3],
+        [0.0, 0.0, 0.3],
+    ];
+    let mut light_indices = vec![0, 1, 2, 3, 4, 5];
+    push_neg_z_arrow(&mut light_positions, &mut light_indices, 1.32, 0.28, 0.14);
+    let light = line_model(device, queue, layout, &light_positions, &light_indices)?;
+
     Ok(GizmoModels {
         perspective,
         orthographic,

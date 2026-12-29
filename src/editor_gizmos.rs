@@ -411,8 +411,36 @@ impl TransformGizmos {
                         0.0,
                         colors[axis],
                     );
-                } else {
-                    painter.circle_filled(end, 5.0, colors[axis]);
+                } else if let Some(end) = project(center + axes[axis] * distance, projection, rect) {
+                    let direction = end - origin;
+                    if direction.length() < 5.0 {
+                        continue;
+                    }
+                    painter.line_segment([origin, end], egui::Stroke::new(3.0, colors[axis]));
+                    if self.tool == Tool::Scale {
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(end, egui::vec2(9.0, 9.0)),
+                            0.0,
+                            colors[axis],
+                        );
+                    } else {
+                        let dir = direction.normalized();
+                        let perp = egui::vec2(-dir.y, dir.x);
+                        let tip = end + dir * 4.0;
+                        let base = end - dir * 8.0;
+                        let half_width = 5.5;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![tip, base + perp * half_width, base - perp * half_width],
+                            colors[axis],
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                    if let Some(pointer) = pointer {
+                        let d = segment_distance(pointer, origin + direction * 0.18, end);
+                        if d < 8.0 && closest.as_ref().is_none_or(|current| d < current.0) {
+                            closest = Some((d, axis, scale_axis, direction, [egui::Vec2::ZERO; 2]));
+                        }
+                    }
                 }
                 if let Some(pointer) = pointer {
                     let d = segment_distance(pointer, origin + direction * 0.18, end);
