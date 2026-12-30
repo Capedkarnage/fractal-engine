@@ -2727,10 +2727,16 @@ fn console_level(line: &str) -> ConsoleLevel {
         || lower.starts_with("=")
         || lower.starts_with("help:")
         || lower.starts_with(" |")
+        || lower.contains(":::")
         || (lower
             .trim_start_matches(|c: char| c.is_ascii_digit())
             .trim_start()
             .starts_with('|')
+            && lower.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        || (lower
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start()
+            .starts_with('+')
             && lower.chars().next().is_some_and(|c| c.is_ascii_digit()))
     {
         ConsoleLevel::Explanation

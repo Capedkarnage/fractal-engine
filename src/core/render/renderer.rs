@@ -13,7 +13,7 @@ use cgmath::{Euler, InnerSpace, Matrix, Matrix3, Matrix4, Quaternion, Rad, Squar
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::core::{
+use crate::{core::{
     components::{
         camera::{Camera, CameraMode},
         light::{Light, LightType},
@@ -29,7 +29,7 @@ use crate::core::{
     physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
     scene::{Object, Scene},
     transform::{ChunkPosition3D, Transform2D, Transform3D},
-};
+}, theme::{CAMERAGIZMO, LIGHTGIZMO}};
 
 use super::{
     anti_aliasing::AntiAliasing,
@@ -1795,12 +1795,12 @@ impl Renderer {
                         for gizmo in gizmos {
                             let (model, color) = match gizmo.kind {
                                 GizmoKind::PerspectiveCamera => {
-                                    (&models.perspective, [0.2, 0.8, 1.0])
+                                    (&models.perspective, CAMERAGIZMO)
                                 }
                                 GizmoKind::OrthographicCamera => {
-                                    (&models.orthographic, [0.2, 0.8, 1.0])
+                                    (&models.orthographic, CAMERAGIZMO)
                                 }
-                                GizmoKind::Light => (&models.light, [1.0, 0.85, 0.2]),
+                                GizmoKind::Light => (&models.light, LIGHTGIZMO),
                             };
                             if is_visible(&model.bounds, gizmo.transform, &frustum) {
                                 draw_items.push(DrawItem {
