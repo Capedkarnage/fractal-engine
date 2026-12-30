@@ -22,7 +22,7 @@ tobj = { version = "3.2", default-features = false, features = ["async"]}
 wgpu = "30.0.0"
 anyhow = "1.0"
 winit = { version = "0.30", features = ["android-native-activity"] }
-egui = { version = "0.38.1", features = ["default_fonts"] }
+egui = { version = "0.38.1", features = ["default_fonts", "experimental"] }
 egui-winit = { version = "0.38.1", default-features = false }
 egui-wgpu = { version = "0.38.1", default-features = false }
 env_logger = "0.10"

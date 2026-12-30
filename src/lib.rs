@@ -38,7 +38,7 @@ pub use game::{
     SimulationState, StartupScene, WindowCommand, WindowMode, WindowSettings,
 };
 
-use crate::theme::{DARKACCENT, LIGHTACCENT};
+use crate::theme::{BG_EXTREME, BG_FAINT, BG_PANEL, BG_WINDOW, BORDER_WINDOW, DARKACCENT, LIGHTACCENT, TEXT_MUTED, TEXT_PRIMARY, WIDGET_HOVERED, WIDGET_INACTIVE};
 
 pub struct Engine;
 
@@ -161,6 +161,25 @@ mod cursor_capture_tests {
     }
 }
 
+
+use egui::theme::{DefaultStyle, StyleProvider};
+use egui::widget_style::{ButtonStyle, StyleArgs};
+
+struct SelectedButtonTheme;
+
+impl StyleProvider<ButtonStyle> for SelectedButtonTheme {
+    fn style(&mut self, args: &StyleArgs<'_>) -> ButtonStyle {
+        let mut style: ButtonStyle = DefaultStyle.style(args);
+
+        if args.has_class(egui::Button::CLASS_SELECTED.as_str()) {
+            style.atom_layout.frame.fill = DARKACCENT;
+            style.atom_layout.frame.stroke = egui::Stroke::new(1.0, LIGHTACCENT);
+        }
+
+        style
+    }
+}
+
 impl<G: Game> State<G> {
     async fn new(
         window: Arc<Window>,
@@ -172,13 +191,46 @@ impl<G: Game> State<G> {
         let mut renderer = Renderer::new(window.clone()).await?;
         let egui_context = egui::Context::default();
         egui_context.set_visuals(egui::Visuals::dark());
+        egui_context.replace_widget_theme::<ButtonStyle>(SelectedButtonTheme);
 
         egui_context.global_style_mut(|style| {
+            style.visuals.panel_fill = BG_PANEL;
+            style.visuals.window_fill = BG_WINDOW;
+            style.visuals.extreme_bg_color = BG_EXTREME;
+            style.visuals.faint_bg_color = BG_FAINT;
+            style.visuals.window_stroke = egui::Stroke::new(1.0, BORDER_WINDOW);
+            style.visuals.override_text_color = Some(TEXT_PRIMARY);
+
             style.visuals.selection.bg_fill = DARKACCENT;
             style.visuals.selection.stroke = egui::Stroke::new(1.0, LIGHTACCENT);
-            style.visuals.widgets.active.weak_bg_fill = DARKACCENT;
+            style.visuals.hyperlink_color = LIGHTACCENT;
+
+            style.visuals.widgets.noninteractive.bg_fill = BG_WINDOW;
+            style.visuals.widgets.noninteractive.weak_bg_fill = BG_WINDOW;
+            style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_WINDOW);
+            style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_MUTED);
+
+            style.visuals.widgets.inactive.bg_fill = WIDGET_INACTIVE;
+            style.visuals.widgets.inactive.weak_bg_fill = WIDGET_INACTIVE;
+            style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_WINDOW);
+            style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+
+            style.visuals.widgets.hovered.bg_fill = WIDGET_HOVERED;
+            style.visuals.widgets.hovered.weak_bg_fill = WIDGET_HOVERED;
+            style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, LIGHTACCENT);
+            style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, TEXT_PRIMARY);
+
             style.visuals.widgets.active.bg_fill = DARKACCENT;
+            style.visuals.widgets.active.weak_bg_fill = DARKACCENT;
+            style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, LIGHTACCENT);
+            style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+
+            style.visuals.widgets.open.bg_fill = WIDGET_HOVERED;
+            style.visuals.widgets.open.weak_bg_fill = WIDGET_HOVERED;
+            style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, LIGHTACCENT);
+            style.visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
         });
+
 
         let egui_state = egui_winit::State::new(
             egui_context.clone(),
