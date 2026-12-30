@@ -1831,50 +1831,29 @@ fn draw_tree_object(
         (selection, add_child.clicked())
     });
     let (selection, add_child) = row.inner;
+    let indent = 14.0_f32;
+    let spacing_y = ui.spacing().item_spacing.y;
+    let rect = row.response.rect;
     let stroke = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color);
+    let painter = ui.painter();
+
+    let y_top = rect.top() - spacing_y * 0.5;
+    let y_bottom = rect.bottom() + spacing_y * 0.5;
+    let y_mid = rect.center().y;
+
     for (level, has_next) in continuation.iter().enumerate() {
-        let x = row.response.rect.left() + level as f32 * 14.0 + 7.0;
-        if level + 1 == depth {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(
-                        x,
-                        row.response.rect.top()
-                            - row.response.rect.height() * 0.5
-                            - ui.spacing().item_spacing.y,
-                    ),
-                    egui::pos2(
-                        x,
-                        if *has_next {
-                            row.response.rect.bottom() + ui.spacing().item_spacing.y * 0.5
-                        } else {
-                            row.response.rect.center().y
-                        },
-                    ),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(x, row.response.rect.center().y),
-                    egui::pos2(x + 7.0, row.response.rect.center().y),
-                ],
+        let x = rect.left() + level as f32 * indent + indent * 0.5;
+        let is_current = level + 1 == depth;
+
+        if is_current {
+            let v_end = if *has_next { y_bottom } else { y_mid };
+            painter.line_segment([egui::pos2(x, y_top), egui::pos2(x, v_end)], stroke);
+            painter.line_segment(
+                [egui::pos2(x, y_mid), egui::pos2(x + indent * 0.5, y_mid)],
                 stroke,
             );
         } else if *has_next {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(
-                        x,
-                        row.response.rect.top() - ui.spacing().item_spacing.y * 0.5,
-                    ),
-                    egui::pos2(
-                        x,
-                        row.response.rect.bottom() + ui.spacing().item_spacing.y * 0.5,
-                    ),
-                ],
-                stroke,
-            );
+            painter.line_segment([egui::pos2(x, y_top), egui::pos2(x, y_bottom)], stroke);
         }
     }
     if selection.clicked() {
