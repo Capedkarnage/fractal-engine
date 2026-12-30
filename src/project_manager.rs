@@ -46,7 +46,7 @@ fn recent_file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    base.map(|path| path.join("fractal-engine").join("recent-projects.ron"))
+    base.map(|path| path.join("fractal-engine").join("recent-projects.fdat"))
 }
 
 fn load_recent(path: &Path) -> Result<Vec<PathBuf>> {
@@ -202,7 +202,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&path).unwrap();
-        let recent_file = path.join("settings").join("recent.ron");
+        let recent_file = path.join("settings").join("recent.fdat");
         let recent = vec![path.join("first"), path.join("second")];
         save_recent(&recent_file, &recent).unwrap();
         assert_eq!(load_recent(&recent_file).unwrap(), recent);

@@ -763,7 +763,7 @@ impl EngineEditor {
         if self.project_root.as_os_str().is_empty() {
             return;
         }
-        let path = self.project_root.join(".fractal/editor-options.ron");
+        let path = self.project_root.join(".fractal/editor-options.fdat");
         let options = match std::fs::read_to_string(&path) {
             Ok(text) => match ron::from_str::<EditorOptions>(&text) {
                 Ok(options) if options.is_valid() => options,
@@ -833,7 +833,7 @@ impl EngineEditor {
             std::fs::create_dir_all(&directory)?;
             let text = ron::ser::to_string_pretty(&options, ron::ser::PrettyConfig::default())?;
             engine::core::file_io::write_atomic(
-                &directory.join("editor-options.ron"),
+                &directory.join("editor-options.fdat"),
                 text.as_bytes(),
             )?;
             Ok(())
@@ -869,7 +869,7 @@ impl EngineEditor {
             return;
         }
         self.panel_layout_initialized = true;
-        let path = self.project_root.join(".fractal/editor-layout.ron");
+        let path = self.project_root.join(".fractal/editor-layout.fdat");
         let layout = match std::fs::read_to_string(&path) {
             Ok(text) => match ron::from_str::<EditorPanelLayout>(&text) {
                 Ok(layout) if layout.is_valid() => layout,
@@ -912,7 +912,7 @@ impl EngineEditor {
             std::fs::create_dir_all(&directory)?;
             let text = ron::ser::to_string_pretty(&layout, ron::ser::PrettyConfig::default())?;
             engine::core::file_io::write_atomic(
-                &directory.join("editor-layout.ron"),
+                &directory.join("editor-layout.fdat"),
                 text.as_bytes(),
             )?;
             Ok(())
@@ -3856,7 +3856,7 @@ mod tests {
         let fresh_context = egui::Context::default();
         reopened.initialize_panel_layout(&fresh_context);
         assert_eq!(super::editor_panel_layout(&fresh_context), Some(expected));
-        std::fs::remove_file(project.join(".fractal/editor-layout.ron")).unwrap();
+        std::fs::remove_file(project.join(".fractal/editor-layout.fdat")).unwrap();
         std::fs::remove_dir(project.join(".fractal")).unwrap();
         std::fs::remove_dir(project).unwrap();
     }
@@ -3957,7 +3957,7 @@ mod tests {
                 EditorCommand::ToggleRenderMode(super::RenderMode::ColliderView),
             ]
         ));
-        std::fs::remove_file(project.join(".fractal/editor-options.ron")).unwrap();
+        std::fs::remove_file(project.join(".fractal/editor-options.fdat")).unwrap();
         std::fs::remove_dir(project.join(".fractal")).unwrap();
         std::fs::remove_dir(project).unwrap();
     }

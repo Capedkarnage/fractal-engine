@@ -12,7 +12,7 @@ On Linux, the system dialog requires Zenity, KDialog, or YAD.
 Use **File > Close Project** to return to the Project Manager, or **File > Quit**
 to exit. Both ask before discarding unsaved changes.
 
-The editor remembers panel sizes per project in `.fractal/editor-layout.ron`.
+The editor remembers panel sizes per project in `.fractal/editor-layout.fdat`.
 Use the button beside **Console** to collapse it to the status line; expand it
 from the status line. The line also displays information, warning, and error
 counts for retained console output.
