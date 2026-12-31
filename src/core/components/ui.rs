@@ -8,7 +8,10 @@ use std::{
     rc::Rc,
 };
 
-use crate::{core::scene::Scene, theme::{COMPILE, ERROR, EXPLANATION, INFO, LIGHTACCENT, RUNNING, WARNING}};
+use crate::{
+    core::scene::Scene,
+    theme::{COMPILE, ERROR, EXPLANATION, INFO, LIGHTACCENT, RUNNING, WARNING},
+};
 use crate::{
     core::scene::{Component, ComponentField, Object},
     theme::DARKACCENT,
@@ -1279,18 +1282,12 @@ fn draw_object_contents(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.colored_label(
-                                                ERROR,
-                                                format!("Errors: {errors}"),
-                                            );
+                                            ui.colored_label(ERROR, format!("Errors: {errors}"));
                                             ui.colored_label(
                                                 WARNING,
                                                 format!("Warnings: {warnings}"),
                                             );
-                                            ui.colored_label(
-                                                INFO,
-                                                format!("Info: {info}"),
-                                            );
+                                            ui.colored_label(INFO, format!("Info: {info}"));
                                             if collapsed {
                                                 ui.separator();
                                                 ui.strong(format!(

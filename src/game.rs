@@ -182,6 +182,7 @@ pub enum StartupScene {
 /// Persistent settings shared by the editor and game runtime.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
+    pub name: String,
     pub startup_scene: StartupScene,
     pub window: WindowSettings,
     pub anti_aliasing: AntiAliasing,
@@ -198,6 +199,7 @@ impl ProjectSettings {
 
     pub fn for_game<G: Game>() -> Self {
         Self {
+            name: "My Fractal Engine Game".to_string(),
             startup_scene: StartupScene::GameDefault,
             window: G::DEFAULT_WINDOW_SETTINGS,
             anti_aliasing: G::ANTI_ALIASING,
