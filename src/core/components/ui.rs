@@ -147,7 +147,6 @@ pub struct ConsolePerformance {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorPanelLayout {
-    pub toolbar: Option<f32>,
     pub inspector: Option<f32>,
     pub hierarchy: Option<f32>,
     pub assets: Option<f32>,
@@ -156,16 +155,10 @@ pub struct EditorPanelLayout {
 
 impl EditorPanelLayout {
     pub fn is_valid(&self) -> bool {
-        [
-            self.toolbar,
-            self.inspector,
-            self.hierarchy,
-            self.assets,
-            self.console,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|size| size.is_finite() && size > 0.0)
+        [self.inspector, self.hierarchy, self.assets, self.console]
+            .into_iter()
+            .flatten()
+            .all(|size| size.is_finite() && size > 0.0)
     }
 }
 
@@ -188,7 +181,6 @@ fn update_editor_panel_size(context: &egui::Context, panel: &str, size: f32) {
     context.data_mut(|data| {
         if let Some(mut layout) = data.get_temp::<EditorPanelLayout>(editor_layout_id()) {
             match panel {
-                "Toolbar" => layout.toolbar = Some(size),
                 "Inspector Panel" => layout.inspector = Some(size),
                 "Hierarchy" => layout.hierarchy = Some(size),
                 "Asset Browser" => layout.assets = Some(size),

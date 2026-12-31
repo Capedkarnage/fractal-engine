@@ -13,23 +13,27 @@ use cgmath::{Euler, InnerSpace, Matrix, Matrix3, Matrix4, Quaternion, Rad, Squar
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::{core::{
-    components::{
-        camera::{Camera, CameraMode},
-        light::{Light, LightType},
-        material::{BlendMode, CullMode, Material as MaterialSettings, MaterialShader},
-        mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
-        sprite2d::Sprite2D,
-        ui::{
-            EguiWidget, EguiWidgetKind, ViewportUiFrame, set_viewport_ui_frame, viewport_ui_frame,
+use crate::{
+    core::{
+        components::{
+            camera::{Camera, CameraMode},
+            light::{Light, LightType},
+            material::{BlendMode, CullMode, Material as MaterialSettings, MaterialShader},
+            mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
+            sprite2d::Sprite2D,
+            ui::{
+                EguiWidget, EguiWidgetKind, ViewportUiFrame, set_viewport_ui_frame,
+                viewport_ui_frame,
+            },
+            viewport::{EditorGizmoViewport, Viewport, ViewportScene},
+            world_environment::{ToneMapping, WorldEnvironment},
         },
-        viewport::{EditorGizmoViewport, Viewport, ViewportScene},
-        world_environment::{ToneMapping, WorldEnvironment},
+        physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
+        scene::{Object, Scene},
+        transform::{ChunkPosition3D, Transform2D, Transform3D},
     },
-    physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
-    scene::{Object, Scene},
-    transform::{ChunkPosition3D, Transform2D, Transform3D},
-}, theme::{CAMERAGIZMO, LIGHTGIZMO}};
+    theme::{CAMERAGIZMO, LIGHTGIZMO},
+};
 
 use super::{
     anti_aliasing::AntiAliasing,
@@ -1794,9 +1798,7 @@ impl Renderer {
                             .expect("editor gizmo models initialized");
                         for gizmo in gizmos {
                             let (model, color) = match gizmo.kind {
-                                GizmoKind::PerspectiveCamera => {
-                                    (&models.perspective, CAMERAGIZMO)
-                                }
+                                GizmoKind::PerspectiveCamera => (&models.perspective, CAMERAGIZMO),
                                 GizmoKind::OrthographicCamera => {
                                     (&models.orthographic, CAMERAGIZMO)
                                 }

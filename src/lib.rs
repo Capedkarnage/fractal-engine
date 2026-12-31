@@ -38,7 +38,10 @@ pub use game::{
     SimulationState, StartupScene, WindowCommand, WindowMode, WindowSettings,
 };
 
-use crate::theme::{BG_EXTREME, BG_FAINT, BG_PANEL, BG_WINDOW, BORDER_WINDOW, DARKACCENT, LIGHTACCENT, TEXT_MUTED, TEXT_PRIMARY, WIDGET_HOVERED, WIDGET_INACTIVE};
+use crate::theme::{
+    BG_EXTREME, BG_FAINT, BG_PANEL, BG_WINDOW, BORDER_WINDOW, DARKACCENT, LIGHTACCENT, TEXT_MUTED,
+    TEXT_PRIMARY, WIDGET_HOVERED, WIDGET_INACTIVE,
+};
 
 pub struct Engine;
 
@@ -161,7 +164,6 @@ mod cursor_capture_tests {
     }
 }
 
-
 use egui::theme::{DefaultStyle, StyleProvider};
 use egui::widget_style::{ButtonStyle, StyleArgs};
 
@@ -230,7 +232,6 @@ impl<G: Game> State<G> {
             style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, LIGHTACCENT);
             style.visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
         });
-
 
         let egui_state = egui_winit::State::new(
             egui_context.clone(),

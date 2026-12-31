@@ -570,6 +570,52 @@ impl EditorOptions {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct EditorConfig {
+    options: EditorOptions,
+    layout: EditorPanelLayout,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn config_dir() -> PathBuf {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let base = if cfg!(windows) {
+        var("APPDATA")
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
+    };
+    base.map(|base| base.join("fractal-engine"))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_config(directory: &std::path::Path) -> Result<EditorConfig> {
+    match std::fs::read_to_string(directory.join("editor.fdat")) {
+        Ok(text) => Ok(ron::from_str(&text)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn update_config(
+    directory: &std::path::Path,
+    change: impl FnOnce(&mut EditorConfig),
+) -> Result<()> {
+    let mut config = read_config(directory)?;
+    change(&mut config);
+    std::fs::create_dir_all(directory)?;
+    let text = ron::ser::to_string_pretty(&config, ron::ser::PrettyConfig::default())?;
+    engine::core::file_io::write_atomic(&directory.join("editor.fdat"), text.as_bytes())?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct EngineEditor {
     project_root: PathBuf,
@@ -657,6 +703,7 @@ struct EngineEditor {
     undo_tracking_error: Option<String>,
     editor_settings_open: Rc<Cell<bool>>,
     requested_undo: Rc<Cell<bool>>,
+    config_dir: PathBuf,
 }
 
 impl EngineEditor {
@@ -760,23 +807,15 @@ impl EngineEditor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn initialize_editor_options(&mut self) {
-        if self.project_root.as_os_str().is_empty() {
+        if self.config_dir.as_os_str().is_empty() {
             return;
         }
-        let path = self.project_root.join(".fractal/editor-options.fdat");
-        let options = match std::fs::read_to_string(&path) {
-            Ok(text) => match ron::from_str::<EditorOptions>(&text) {
-                Ok(options) if options.is_valid() => options,
-                Ok(_) => {
-                    self.set_status("Cannot load editor options: invalid values.");
-                    return;
-                }
-                Err(error) => {
-                    self.set_status(format!("Cannot load editor options: {error}"));
-                    return;
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => EditorOptions::default(),
+        let options = match read_config(&self.config_dir) {
+            Ok(config) if config.options.is_valid() => config.options,
+            Ok(_) => {
+                self.set_status("Cannot load editor options: invalid values.");
+                return;
+            }
             Err(error) => {
                 self.set_status(format!("Cannot load editor options: {error}"));
                 return;
@@ -828,16 +867,7 @@ impl EngineEditor {
         {
             return;
         }
-        let directory = self.project_root.join(".fractal");
-        let result = (|| -> Result<()> {
-            std::fs::create_dir_all(&directory)?;
-            let text = ron::ser::to_string_pretty(&options, ron::ser::PrettyConfig::default())?;
-            engine::core::file_io::write_atomic(
-                &directory.join("editor-options.fdat"),
-                text.as_bytes(),
-            )?;
-            Ok(())
-        })();
+        let result = update_config(&self.config_dir, |config| config.options = options.clone());
         match result {
             Ok(()) => {
                 self.editor_options_saved = Some(options);
@@ -865,25 +895,15 @@ impl EngineEditor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn initialize_panel_layout(&mut self, context: &egui::Context) {
-        if self.panel_layout_initialized || self.project_root.as_os_str().is_empty() {
+        if self.panel_layout_initialized || self.config_dir.as_os_str().is_empty() {
             return;
         }
         self.panel_layout_initialized = true;
-        let path = self.project_root.join(".fractal/editor-layout.fdat");
-        let layout = match std::fs::read_to_string(&path) {
-            Ok(text) => match ron::from_str::<EditorPanelLayout>(&text) {
-                Ok(layout) if layout.is_valid() => layout,
-                Ok(_) => {
-                    self.set_status("Cannot load editor panel sizes: invalid sizes.");
-                    return;
-                }
-                Err(error) => {
-                    self.set_status(format!("Cannot load editor panel sizes: {error}"));
-                    return;
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                EditorPanelLayout::default()
+        let layout = match read_config(&self.config_dir) {
+            Ok(config) if config.layout.is_valid() => config.layout,
+            Ok(_) => {
+                self.set_status("Cannot load editor panel sizes: invalid sizes.");
+                return;
             }
             Err(error) => {
                 self.set_status(format!("Cannot load editor panel sizes: {error}"));
@@ -907,16 +927,7 @@ impl EngineEditor {
         if *previous == layout {
             return;
         }
-        let directory = self.project_root.join(".fractal");
-        let result = (|| -> Result<()> {
-            std::fs::create_dir_all(&directory)?;
-            let text = ron::ser::to_string_pretty(&layout, ron::ser::PrettyConfig::default())?;
-            engine::core::file_io::write_atomic(
-                &directory.join("editor-layout.fdat"),
-                text.as_bytes(),
-            )?;
-            Ok(())
-        })();
+        let result = update_config(&self.config_dir, |config| config.layout = layout.clone());
         self.panel_layout_saved = Some(layout);
         if let Err(error) = result {
             self.set_status(format!("Cannot save editor panel sizes: {error:#}"));
@@ -3199,6 +3210,7 @@ fn main() -> Result<()> {
     editor.engine_root = engine_root.clone();
     #[cfg(not(target_arch = "wasm32"))]
     {
+        editor.config_dir = config_dir();
         let engine_library = project_build::engine_library(&engine_root);
         match project_build::fingerprint(&engine_library) {
             Ok(fingerprint) => editor.engine_library_fingerprint = Some(fingerprint),
@@ -3833,6 +3845,7 @@ mod tests {
         std::fs::create_dir(&project).unwrap();
         let mut editor = EngineEditor {
             project_root: project.clone(),
+            config_dir: project.clone(),
             ..Default::default()
         };
         let context = egui::Context::default();
@@ -3851,14 +3864,13 @@ mod tests {
         output.textures_delta.clear();
         let mut reopened = EngineEditor {
             project_root: project.clone(),
+            config_dir: project.clone(),
             ..Default::default()
         };
         let fresh_context = egui::Context::default();
         reopened.initialize_panel_layout(&fresh_context);
         assert_eq!(super::editor_panel_layout(&fresh_context), Some(expected));
-        std::fs::remove_file(project.join(".fractal/editor-layout.fdat")).unwrap();
-        std::fs::remove_dir(project.join(".fractal")).unwrap();
-        std::fs::remove_dir(project).unwrap();
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3870,6 +3882,7 @@ mod tests {
         let mut scene = Scene::new();
         let mut editor = EngineEditor {
             project_root: project.clone(),
+            config_dir: project.clone(),
             ..Default::default()
         };
         editor.create_editor_ui(&mut scene);
@@ -3908,6 +3921,7 @@ mod tests {
         let mut reopened_scene = Scene::new();
         let mut reopened = EngineEditor {
             project_root: project.clone(),
+            config_dir: project.clone(),
             ..Default::default()
         };
         reopened.create_editor_ui(&mut reopened_scene);
@@ -3957,9 +3971,7 @@ mod tests {
                 EditorCommand::ToggleRenderMode(super::RenderMode::ColliderView),
             ]
         ));
-        std::fs::remove_file(project.join(".fractal/editor-options.fdat")).unwrap();
-        std::fs::remove_dir(project.join(".fractal")).unwrap();
-        std::fs::remove_dir(project).unwrap();
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[test]
