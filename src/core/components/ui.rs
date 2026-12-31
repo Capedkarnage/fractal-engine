@@ -8,8 +8,11 @@ use std::{
     rc::Rc,
 };
 
-use crate::core::scene::{Component, ComponentField, Object};
-use crate::{core::scene::Scene, theme::LIGHTACCENT};
+use crate::{core::scene::Scene, theme::{COMPILE, ERROR, EXPLANATION, INFO, LIGHTACCENT, RUNNING, WARNING}};
+use crate::{
+    core::scene::{Component, ComponentField, Object},
+    theme::DARKACCENT,
+};
 
 mod asset_deletion;
 pub(crate) mod component_properties;
@@ -1277,15 +1280,15 @@ fn draw_object_contents(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.colored_label(
-                                                egui::Color32::LIGHT_RED,
+                                                ERROR,
                                                 format!("Errors: {errors}"),
                                             );
                                             ui.colored_label(
-                                                egui::Color32::YELLOW,
+                                                WARNING,
                                                 format!("Warnings: {warnings}"),
                                             );
                                             ui.colored_label(
-                                                egui::Color32::LIGHT_BLUE,
+                                                INFO,
                                                 format!("Info: {info}"),
                                             );
                                             if collapsed {
@@ -2636,14 +2639,14 @@ fn draw_console(
             }
             for line in lines {
                 let color = match console_level(line) {
-                    ConsoleLevel::Info => egui::Color32::WHITE,
-                    ConsoleLevel::Warning => egui::Color32::YELLOW,
-                    ConsoleLevel::Error => egui::Color32::LIGHT_RED,
-                    ConsoleLevel::Compile => egui::Color32::ORANGE,
-                    ConsoleLevel::Running => egui::Color32::GREEN,
-                    ConsoleLevel::Success => egui::Color32::PURPLE,
-                    ConsoleLevel::EngineAction => egui::Color32::MAGENTA,
-                    ConsoleLevel::Explanation => egui::Color32::LIGHT_BLUE,
+                    ConsoleLevel::Info => INFO,
+                    ConsoleLevel::Warning => WARNING,
+                    ConsoleLevel::Error => ERROR,
+                    ConsoleLevel::Compile => COMPILE,
+                    ConsoleLevel::Running => RUNNING,
+                    ConsoleLevel::Success => DARKACCENT,
+                    ConsoleLevel::EngineAction => LIGHTACCENT,
+                    ConsoleLevel::Explanation => EXPLANATION,
                 };
                 ui.label(egui::RichText::new(line).monospace().color(color));
             }
