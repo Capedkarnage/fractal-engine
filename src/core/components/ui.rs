@@ -1120,22 +1120,16 @@ fn draw_object_contents(
             let layout = editor_panel_layout(ui.ctx()).unwrap_or_default();
             match position {
                 DockPanelKind::Top => {
-                    let mut panel = egui::Panel::top(id).resizable(true);
-                    if let Some(size) = layout.toolbar {
-                        panel = panel.default_size(size);
-                    }
-                    let result = panel.show(ui, |ui| {
-                        draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
-                    });
-                    update_editor_panel_size(
-                        ui.ctx(),
-                        &object.name(),
-                        result.response.rect.height(),
-                    );
+                    egui::Panel::top(id)
+                        .exact_size(32.0)
+                        .resizable(false)
+                        .show(ui, |ui| {
+                            draw_children(ui, &children, scene, selected, tree_root, viewport_rect)
+                        });
                 }
                 DockPanelKind::Left => {
                     let result = egui::Panel::left(id)
-                        .default_size(layout.inspector.unwrap_or(250.0))
+                        .default_size(layout.inspector.unwrap_or(450.0))
                         .resizable(true)
                         .show(ui, |ui| {
                             egui::ScrollArea::both()
@@ -1172,7 +1166,7 @@ fn draw_object_contents(
                             {
                                 let assets =
                                     egui::Panel::bottom(("asset_browser", object.identity()))
-                                        .default_size(layout.assets.unwrap_or(280.0))
+                                        .default_size(layout.assets.unwrap_or(630.0))
                                         .min_size(120.0)
                                         .resizable(true)
                                         .show(ui, |ui| {
@@ -1249,7 +1243,7 @@ fn draw_object_contents(
                     {
                         let panel_id = egui::IdSalt::new((object.identity(), collapsed));
                         let mut panel = egui::Panel::bottom(panel_id)
-                            .default_size(layout.console.unwrap_or(180.0))
+                            .default_size(layout.console.unwrap_or(480.0))
                             .min_size(64.0)
                             .resizable(!collapsed);
                         if collapsed {
