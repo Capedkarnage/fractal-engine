@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::any::Any;
 
 use cgmath::Vector3;
 use serde::{Deserialize, Serialize};
 
-use crate::core::scene::{Component, ComponentField};
+use crate::core::scene::Component;
+#[cfg(feature = "editor")]
+use crate::core::scene::ComponentField;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ToneMapping {
@@ -152,6 +155,7 @@ impl Component for WorldEnvironment {
         self
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Environment", |ui| {
             crate::core::components::ui::component_properties::draw_world_environment(ui, self, 0);

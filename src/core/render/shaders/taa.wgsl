@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 struct FullscreenOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,

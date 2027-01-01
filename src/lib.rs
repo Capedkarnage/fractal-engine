@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 pub mod core;
 pub mod game;
 pub mod theme;
@@ -549,6 +550,7 @@ impl<G: Game> State<G> {
                 }
                 command @ (EditorCommand::RestoreScene { .. }
                 | EditorCommand::UndoScene { .. }
+                | EditorCommand::RedoScene { .. }
                 | EditorCommand::RestoreSceneAtSource { .. }) => {
                     let (serialized, preserved_roots, source_path, source_is_local, message) =
                         match command {
@@ -571,6 +573,16 @@ impl<G: Game> State<G> {
                                 self.scene.source_path().map(PathBuf::from),
                                 self.scene.source_is_local(),
                                 "Scene edit undone",
+                            ),
+                            EditorCommand::RedoScene {
+                                serialized,
+                                preserved_roots,
+                            } => (
+                                serialized,
+                                preserved_roots,
+                                self.scene.source_path().map(PathBuf::from),
+                                self.scene.source_is_local(),
+                                "Scene edit redone",
                             ),
                             EditorCommand::RestoreSceneAtSource {
                                 serialized,
@@ -1136,15 +1148,6 @@ impl<G: Game> ApplicationHandler<EngineEvent<G>> for App<G> {
         };
         if !egui_response.consumed || forward_consumed {
             state.input.process_window_event(&event);
-        }
-        if state.input.was_key_just_pressed(KeyCode::Escape) {
-            if state.game.request_close() {
-                event_loop.exit();
-            } else {
-                state.sync_cursor_lock();
-                state.window.request_redraw();
-            }
-            return;
         }
 
         match event {

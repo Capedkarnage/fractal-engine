@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 use std::{any::Any, time::Duration};
 
 use serde::{Deserialize, Serialize};

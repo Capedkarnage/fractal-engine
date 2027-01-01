@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -6,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use engine::{ProjectSettings, StartupScene};
+use fractal_engine_runtime::{ProjectSettings, StartupScene};
 
 use crate::{project_build, project_manager};
 
@@ -51,13 +52,13 @@ impl ExportTarget {
         match self {
             Self::Linux => (
                 "fractal-game",
-                "libengine.so",
+                "libfractal_engine_runtime.so",
                 "libfractal_user_scripts.so",
                 ".so",
             ),
             Self::Windows => (
                 "fractal-game.exe",
-                "engine.dll",
+                "fractal_engine_runtime.dll",
                 "fractal_user_scripts.dll",
                 ".dll",
             ),
@@ -260,11 +261,12 @@ pub fn export_with_progress(
         &project,
         &[
             "build",
+            "--no-default-features",
             "--release",
             "--target",
             triple,
             "--package",
-            "engine",
+            "fractal-engine-runtime",
             "--lib",
             "--bin",
             "fractal-game",
@@ -321,14 +323,11 @@ pub fn export_with_progress(
             &standard_library,
             new_export.join(standard_library.file_name().unwrap()),
         )?;
-        fs::copy(
-            project.join(ProjectSettings::FILE_NAME),
-            new_export.join(ProjectSettings::FILE_NAME),
-        )?;
         progress("Compressing and obfuscating project resources.");
-        engine::core::resource_pack::write_pack(
+        fractal_engine_runtime::core::resource_pack::write_pack_with_project_settings(
             &project.join("res"),
-            &new_export.join(engine::core::resource_pack::FILE_NAME),
+            &project.join(ProjectSettings::FILE_NAME),
+            &new_export.join(fractal_engine_runtime::core::resource_pack::FILE_NAME),
         )?;
         let native = cfg!(target_arch = "x86_64")
             && match target {
@@ -394,268 +393,4 @@ pub fn export_with_progress(
         "Exported to '{}'.\n{output}",
         destination.display()
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "fractal-export-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-
-        fn project(&self) -> PathBuf {
-            let project = project_manager::create_project(&self.0.join("project")).unwrap();
-            let mut settings =
-                ProjectSettings::load_optional(project.join(ProjectSettings::FILE_NAME))
-                    .unwrap()
-                    .unwrap();
-            settings.startup_scene = StartupScene::File("res/main.fscn".to_owned());
-            settings
-                .save(project.join(ProjectSettings::FILE_NAME))
-                .unwrap();
-            fs::write(project.join("res/smoke.rs"), r#"
-                use std::any::Any;
-                use serde::{Deserialize, Serialize};
-                use crate::core::components::script_runtime::{ScriptComponent, register_script_component};
-                #[derive(Default, Deserialize, Serialize)]
-                pub struct ExportSmoke;
-                pub const COMPONENT_NAME: &str = "Export Smoke Script";
-                impl ScriptComponent for ExportSmoke {
-                    fn as_any(&self) -> &dyn Any { self }
-                }
-                register_script_component!(ExportSmoke);
-            "#).unwrap();
-            let engine = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let fingerprint =
-                project_build::fingerprint(&project_build::engine_library(engine)).unwrap();
-            let (_, changed) = project_build::build_project(engine, &project, fingerprint).unwrap();
-            assert!(
-                !changed,
-                "engine library changed while building the test project"
-            );
-            let library = project_build::cached_scripts(&project, fingerprint, engine).unwrap();
-            engine::core::components::script_runtime::load_library(engine, &library).unwrap();
-            let mut scene = engine::core::scene::Scene::new();
-            let object = scene.create_object("Exported Scene");
-            object.add_boxed_component(
-                engine::core::components::script_runtime::create_component("Export Smoke Script")
-                    .unwrap()
-                    .unwrap(),
-            );
-            scene.save(project.join("res/main.fscn")).unwrap();
-            project
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            if let Err(error) = fs::remove_dir_all(&self.0) {
-                eprintln!(
-                    "Cannot remove test directory '{}': {error}",
-                    self.0.display()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn exports_use_project_platform_folders() {
-        let directory = TestDirectory::new();
-        let project = project_manager::create_project(&directory.0.join("project")).unwrap();
-        assert_eq!(
-            ExportTarget::destination(&project, ExportTarget::Linux).unwrap(),
-            project.join("export/linux")
-        );
-        assert_eq!(
-            ExportTarget::destination(&project, ExportTarget::Windows).unwrap(),
-            project.join("export/windows")
-        );
-    }
-
-    #[test]
-    fn export_requires_a_main_scene_and_does_not_overwrite() {
-        let directory = TestDirectory::new();
-        let project = project_manager::create_project(&directory.0.join("project")).unwrap();
-        assert!(validate_main_scene(&project).is_err());
-        let settings_path = project.join(ProjectSettings::FILE_NAME);
-        let mut settings = ProjectSettings::load_optional(&settings_path)
-            .unwrap()
-            .unwrap();
-        settings.startup_scene = StartupScene::File("../outside.fscn".to_owned());
-        settings.save(&settings_path).unwrap();
-        assert!(validate_main_scene(&project).is_err());
-        fs::write(project.join("res/main.fscn"), "valid path").unwrap();
-        settings.startup_scene = StartupScene::File("res/main.fscn".to_owned());
-        settings.save(&settings_path).unwrap();
-        assert!(validate_main_scene(&project).is_ok());
-        let output = directory.0.join("existing");
-        fs::create_dir(&output).unwrap();
-        fs::write(output.join("keep"), "original").unwrap();
-        assert!(
-            export(
-                Path::new(env!("CARGO_MANIFEST_DIR")),
-                &project,
-                &output,
-                ExportTarget::Linux,
-                false,
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read_to_string(output.join("keep")).unwrap(), "original");
-    }
-
-    #[test]
-    #[ignore = "builds a complete Linux release"]
-    fn exports_and_runs_linux_game() {
-        let directory = TestDirectory::new();
-        let project = directory.project();
-        let destination = directory.0.join("linux");
-        export(
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-            &project,
-            &destination,
-            ExportTarget::Linux,
-            false,
-        )
-        .unwrap();
-        let output = Command::new(destination.join("fractal-game"))
-            .arg("--self-check")
-            .current_dir(&directory.0)
-            .env_remove("LD_LIBRARY_PATH")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "status: {}; stdout: {}; stderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("Export Smoke Script"));
-        assert!(
-            destination
-                .join(engine::core::resource_pack::FILE_NAME)
-                .is_file()
-        );
-        assert!(!destination.join("res").exists());
-        fs::write(
-            destination.join("previous-export"),
-            "keep until replacement succeeds",
-        )
-        .unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            std::os::unix::fs::symlink("main.fscn", project.join("res/link")).unwrap();
-            assert!(
-                export(
-                    Path::new(env!("CARGO_MANIFEST_DIR")),
-                    &project,
-                    &destination,
-                    ExportTarget::Linux,
-                    true,
-                )
-                .is_err()
-            );
-            assert!(destination.join("previous-export").is_file());
-            fs::remove_file(project.join("res/link")).unwrap();
-        }
-        export(
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-            &project,
-            &destination,
-            ExportTarget::Linux,
-            true,
-        )
-        .unwrap();
-        assert!(!destination.join("previous-export").exists());
-        assert!(
-            destination
-                .join(engine::core::resource_pack::FILE_NAME)
-                .is_file()
-        );
-    }
-
-    #[test]
-    #[ignore = "cross-builds a complete Windows release"]
-    fn exports_windows_game() {
-        let directory = TestDirectory::new();
-        let project = directory.project();
-        let destination = directory.0.join("windows");
-        export(
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-            &project,
-            &destination,
-            ExportTarget::Windows,
-            false,
-        )
-        .unwrap();
-        for file in [
-            "fractal-game.exe",
-            "engine.dll",
-            "fractal_user_scripts.dll",
-            "libgcc_s_seh-1.dll",
-            "libwinpthread-1.dll",
-            engine::core::resource_pack::FILE_NAME,
-        ] {
-            assert!(destination.join(file).is_file(), "{file}");
-        }
-        let imports = Command::new("x86_64-w64-mingw32-objdump")
-            .args(["-p"])
-            .arg(destination.join("fractal-game.exe"))
-            .output()
-            .unwrap();
-        assert!(imports.status.success());
-        assert!(String::from_utf8_lossy(&imports.stdout).contains("engine.dll"));
-        #[cfg(target_os = "linux")]
-        {
-            let prefix = directory.0.join("wine");
-            let output = Command::new("timeout")
-                .args(["90s", "wine"])
-                .arg(destination.join("fractal-game.exe"))
-                .arg("--self-check")
-                .current_dir(&directory.0)
-                .env("WINEPREFIX", &prefix)
-                .env("WINEARCH", "win64")
-                .env("WINEDEBUG", "-all,+loaddll")
-                .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
-                .env("DISPLAY", "")
-                .output()
-                .expect("run the Windows game with Wine");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success(),
-                "status: {}; stdout: {}; stderr: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                stderr
-                    .chars()
-                    .rev()
-                    .take(10000)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>()
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("Export Smoke Script"));
-            let waited = Command::new("timeout")
-                .args(["30s", "wineserver", "-w"])
-                .env("WINEPREFIX", &prefix)
-                .status()
-                .unwrap();
-            assert!(waited.success(), "Wine processes did not exit");
-        }
-    }
 }

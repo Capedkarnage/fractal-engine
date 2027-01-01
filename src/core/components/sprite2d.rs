@@ -1,11 +1,14 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::{any::Any, rc::Rc};
 
 use cgmath::Vector2;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "editor")]
+use crate::core::scene::ComponentField;
 use crate::core::{
     render::Texture,
-    scene::{Component, ComponentField, ComponentType},
+    scene::{Component, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -98,6 +101,7 @@ impl Component for Sprite2D {
         vec![ComponentType::of::<Transform3D>()]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Sprite", |ui| {
             crate::core::components::ui::component_properties::draw_sprite(ui, self);

@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::any::Any;
 
 use cgmath::Vector3;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "editor")]
+use crate::core::scene::ComponentField;
 use crate::core::{
-    scene::{Component, ComponentField, ComponentType},
+    scene::{Component, ComponentType},
     transform::Transform3D,
 };
 
@@ -112,6 +115,7 @@ impl Component for Light {
         }
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Lighting", |ui| {
             crate::core::components::ui::component_properties::draw_light(ui, self, 0);

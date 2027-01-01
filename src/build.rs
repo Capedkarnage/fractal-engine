@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 use anyhow::*;
 use fs_extra::copy_items;
 use fs_extra::dir::CopyOptions;
@@ -36,24 +37,41 @@ fn collect_resource_paths(directory: &Path, scripts: &mut Vec<PathBuf>) -> Resul
 }
 
 fn main() -> Result<()> {
-    if env::var("CARGO_PKG_NAME")? == "engine" {
+    if env::var("CARGO_PKG_NAME")? == "fractal-engine-runtime" {
         // Script edits must not rebuild the shared engine while the editor is running.
         println!("cargo:rerun-if-changed=src/build.rs");
         match env::var("CARGO_CFG_TARGET_OS")?.as_str() {
             "linux" => {
-                println!("cargo:rustc-link-arg-bin=engine=-Wl,-rpath,$ORIGIN");
+                if env::var_os("CARGO_FEATURE_EDITOR").is_some() {
+                    println!("cargo:rustc-link-arg-bin=fractal-editor=-Wl,-rpath,$ORIGIN");
+                }
                 println!("cargo:rustc-link-arg-bin=fractal-game=-Wl,-rpath,$ORIGIN");
             }
             "macos" => {
-                println!("cargo:rustc-link-arg-bin=engine=-Wl,-rpath,@loader_path");
+                if env::var_os("CARGO_FEATURE_EDITOR").is_some() {
+                    println!("cargo:rustc-link-arg-bin=fractal-editor=-Wl,-rpath,@loader_path");
+                }
                 println!("cargo:rustc-link-arg-bin=fractal-game=-Wl,-rpath,@loader_path");
             }
             _ => {}
         }
         let out_dir = env::var("OUT_DIR")?;
-        let mut copy_options = CopyOptions::new();
-        copy_options.overwrite = true;
-        copy_items(&["res/"], out_dir, &copy_options)?;
+        let resource_dir = Path::new("res");
+        match fs::metadata(resource_dir) {
+            std::result::Result::Ok(metadata) if metadata.is_dir() => {
+                println!("cargo:rerun-if-changed={}", resource_dir.display());
+                let mut copy_options = CopyOptions::new();
+                copy_options.overwrite = true;
+                copy_items(&["res/"], out_dir, &copy_options)?;
+            }
+            std::result::Result::Ok(_) => bail!("Path 'res/' exists but is not a directory"),
+            std::result::Result::Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(Path::new(&out_dir).join("res"))?;
+            }
+            std::result::Result::Err(error) => {
+                return Err(anyhow::Error::new(error).context("Cannot access engine resources"));
+            }
+        }
         return Ok(());
     }
 

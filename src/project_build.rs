@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read},
@@ -9,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use engine::core::components::script_runtime;
+use fractal_engine_runtime::core::components::script_runtime;
 
 pub type EngineFingerprint = (u64, SystemTime);
 
@@ -48,7 +49,7 @@ pub fn engine_library(engine_root: &Path) -> PathBuf {
             "release"
         })
         .join(format!(
-            "{}engine{}",
+            "{}fractal_engine_runtime{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         ))
@@ -223,16 +224,22 @@ pub fn build_project_with_progress(
     }
     progress("Building engine and project scripts.");
     let mut command = Command::new("cargo");
+    command.args([
+        "build",
+        "--package",
+        "fractal-engine-runtime",
+        "--package",
+        "fractal-user-scripts",
+        "--color",
+        "never",
+    ]);
+    if cfg!(feature = "editor") {
+        command.args([
+            "--features",
+            "fractal-engine-runtime/editor,fractal-user-scripts/editor",
+        ]);
+    }
     command
-        .args([
-            "build",
-            "--package",
-            "engine",
-            "--package",
-            "fractal-user-scripts",
-            "--color",
-            "never",
-        ])
         .args(script_runtime::compile_profile_args())
         .env("FRACTAL_PROJECT_DIR", project)
         .env("CARGO_TARGET_DIR", engine.join("target"))
@@ -306,7 +313,7 @@ mod tests {
         )
         .unwrap();
         let engine_fingerprint = fingerprint(&engine_library(engine)).unwrap();
-        let mut scene = engine::core::scene::Scene::new();
+        let mut scene = fractal_engine_runtime::core::scene::Scene::new();
         for (project, expected, other) in [
             (&first, "First Project Script", "Second Project Script"),
             (&second, "Second Project Script", "First Project Script"),

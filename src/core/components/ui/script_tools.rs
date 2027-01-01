@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use egui::{Ui, Window};
 use std::{
     cell::RefCell,
@@ -286,18 +287,22 @@ register_script_component!({type_name});
 
 #[cfg(not(target_arch = "wasm32"))]
 fn open_external_editor(path: &Path) -> Result<String, String> {
-    let absolute_path = std::env::current_dir()
-        .map_err(|error| format!("Could not resolve the script path: {error}"))?
-        .join(path);
+    let project_root = std::env::current_dir()
+        .map_err(|error| format!("Could not resolve the project path: {error}"))?
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve the project path: {error}"))?;
+    let absolute_path = project_root.join(path);
+    let workspace = create_script_workspace(&project_root, &engine_source_root()?)?;
     let mut failures = Vec::new();
 
     for editor in ["code", "code-insiders", "codium"] {
         match Command::new(editor)
             .arg("--reuse-window")
+            .arg(&workspace)
             .arg(&absolute_path)
             .spawn()
         {
-            Ok(_) => return Ok(editor.to_owned()),
+            Ok(_) => return Ok(format!("{editor} (project-aware Rust Analyzer workspace)")),
             Err(error) => failures.push(format!("{editor}: {error}")),
         }
     }
@@ -319,6 +324,132 @@ fn open_external_editor(path: &Path) -> Result<String, String> {
             ))
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn engine_source_root() -> Result<PathBuf, String> {
+    let is_engine_root = |path: &Path| {
+        path.join("Cargo.toml").is_file()
+            && path.join("src/build.rs").is_file()
+            && path.join("script-library/Cargo.toml").is_file()
+    };
+
+    if let Some(path) = std::env::var_os("FRACTAL_ENGINE_DIR") {
+        let path = PathBuf::from(path)
+            .canonicalize()
+            .map_err(|error| format!("Could not open FRACTAL_ENGINE_DIR: {error}"))?;
+        if is_engine_root(&path) {
+            return Ok(path);
+        }
+        return Err("FRACTAL_ENGINE_DIR does not point to the engine source directory.".to_owned());
+    }
+
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(path) = executable.ancestors().find(|path| is_engine_root(path))
+    {
+        return path
+            .canonicalize()
+            .map_err(|error| format!("Could not resolve the engine source directory: {error}"));
+    }
+
+    let built_from = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if is_engine_root(&built_from) {
+        return Ok(built_from);
+    }
+
+    Err(
+        "Cannot locate the engine source directory; set FRACTAL_ENGINE_DIR to its location."
+            .to_owned(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_script_workspace(project_root: &Path, engine_root: &Path) -> Result<PathBuf, String> {
+    let project_root = project_root
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve the project path: {error}"))?;
+    let engine_root = engine_root
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve the engine source directory: {error}"))?;
+    let script_manifest = engine_root.join("script-library/Cargo.toml");
+    if !script_manifest.is_file() {
+        return Err(format!(
+            "Cannot find the script library manifest at '{}'.",
+            script_manifest.display()
+        ));
+    }
+
+    let workspace_directory = project_root.join(".fractal");
+    std::fs::create_dir_all(&workspace_directory).map_err(|error| {
+        format!(
+            "Could not create script editor settings directory '{}': {error}",
+            workspace_directory.display()
+        )
+    })?;
+    let target_directory = workspace_directory.join("rust-analyzer-target");
+    let workspace_path = workspace_directory.join("rust-scripts.code-workspace");
+    let mut cargo_env = serde_json::Map::new();
+    cargo_env.insert(
+        "FRACTAL_PROJECT_DIR".to_owned(),
+        project_root.to_string_lossy().into_owned().into(),
+    );
+    cargo_env.insert(
+        "CARGO_TARGET_DIR".to_owned(),
+        target_directory.to_string_lossy().into_owned().into(),
+    );
+    if std::env::var_os("FRACTAL_STANDALONE_ROOT").is_some() {
+        for name in [
+            "PATH",
+            "LD_LIBRARY_PATH",
+            "CARGO_HOME",
+            "RUSTC",
+            "RUSTDOC",
+            "ZIG_GLOBAL_CACHE_DIR",
+            "ZIG_LOCAL_CACHE_DIR",
+            "CC",
+            "AR",
+            "CC_x86_64_unknown_linux_gnu",
+            "CC_x86_64_pc_windows_gnu",
+            "AR_x86_64_unknown_linux_gnu",
+            "AR_x86_64_pc_windows_gnu",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
+            "FRACTAL_STANDALONE_ROOT",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                cargo_env.insert(name.to_owned(), value.to_string_lossy().into_owned().into());
+            }
+        }
+    }
+    let workspace = serde_json::json!({
+        "folders": [{ "path": ".." }],
+        "extensions": {
+            "recommendations": ["rust-lang.rust-analyzer"]
+        },
+        "settings": {
+            "rust-analyzer.linkedProjects": [
+                script_manifest.to_string_lossy().into_owned()
+            ],
+            "rust-analyzer.cargo.features": [
+                "fractal-engine-runtime/editor",
+                "fractal-user-scripts/editor"
+            ],
+            "rust-analyzer.cargo.buildScripts.enable": true,
+            "rust-analyzer.cargo.extraEnv": cargo_env,
+            "rust-analyzer.procMacro.enable": true,
+            "rust-analyzer.completion.autoimport.enable": true,
+            "rust-analyzer.check.workspace": false
+        }
+    });
+    let contents = serde_json::to_vec_pretty(&workspace)
+        .map_err(|error| format!("Could not serialize Rust script editor settings: {error}"))?;
+    std::fs::write(&workspace_path, contents).map_err(|error| {
+        format!(
+            "Could not write Rust script editor settings '{}': {error}",
+            workspace_path.display()
+        )
+    })?;
+    Ok(workspace_path)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -380,5 +511,59 @@ mod tests {
         assert!(source.contains("impl ScriptComponent for ScriptMovement"));
         assert!(source.contains("fn update(&mut self, _object: &Object, _delta: Duration)"));
         assert!(source.contains("register_script_component!(ScriptMovement);"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn script_workspace_enables_project_api_completion_and_auto_imports() {
+        let project_root = std::env::temp_dir().join(format!(
+            "fractal-script-workspace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&project_root).unwrap();
+        let engine_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        let workspace_path = create_script_workspace(&project_root, engine_root).unwrap();
+        let workspace: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&workspace_path).unwrap()).unwrap();
+        let settings = &workspace["settings"];
+
+        assert_eq!(workspace["folders"][0]["path"], "..");
+        assert_eq!(
+            workspace["extensions"]["recommendations"][0],
+            "rust-lang.rust-analyzer"
+        );
+        assert_eq!(
+            settings["rust-analyzer.linkedProjects"][0],
+            engine_root
+                .canonicalize()
+                .unwrap()
+                .join("script-library/Cargo.toml")
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(
+            settings["rust-analyzer.cargo.features"],
+            serde_json::json!([
+                "fractal-engine-runtime/editor",
+                "fractal-user-scripts/editor"
+            ])
+        );
+        assert_eq!(
+            settings["rust-analyzer.cargo.extraEnv"]["FRACTAL_PROJECT_DIR"],
+            project_root
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(settings["rust-analyzer.completion.autoimport.enable"], true);
+        assert_eq!(settings["rust-analyzer.check.workspace"], false);
+
+        std::fs::remove_dir_all(project_root).unwrap();
     }
 }

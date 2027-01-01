@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -13,26 +14,22 @@ use cgmath::{Euler, InnerSpace, Matrix, Matrix3, Matrix4, Quaternion, Rad, Squar
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::{
-    core::{
-        components::{
-            camera::{Camera, CameraMode},
-            light::{Light, LightType},
-            material::{BlendMode, CullMode, Material as MaterialSettings, MaterialShader},
-            mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
-            sprite2d::Sprite2D,
-            ui::{
-                EguiWidget, EguiWidgetKind, ViewportUiFrame, set_viewport_ui_frame,
-                viewport_ui_frame,
-            },
-            viewport::{EditorGizmoViewport, Viewport, ViewportScene},
-            world_environment::{ToneMapping, WorldEnvironment},
+use crate::core::{
+    components::{
+        camera::{Camera, CameraMode},
+        light::{Light, LightType},
+        material::{BlendMode, CullMode, Material as MaterialSettings, MaterialShader},
+        mesh3d::{Mesh3D, PrimitiveKind, PrimitiveShape},
+        sprite2d::Sprite2D,
+        ui::{
+            EguiWidget, EguiWidgetKind, ViewportUiFrame, set_viewport_ui_frame, viewport_ui_frame,
         },
-        physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
-        scene::{Object, Scene},
-        transform::{ChunkPosition3D, Transform2D, Transform3D},
+        viewport::{Viewport, ViewportScene},
+        world_environment::{ToneMapping, WorldEnvironment},
     },
-    theme::{CAMERAGIZMO, LIGHTGIZMO},
+    physics::{Collider2D, Collider3D, ColliderShape2D, ColliderShape3D},
+    scene::{Object, Scene},
+    transform::{ChunkPosition3D, Transform2D, Transform3D},
 };
 
 use super::{
@@ -41,6 +38,12 @@ use super::{
     resources,
     texture::Texture,
 };
+
+#[cfg(feature = "editor")]
+#[path = "editor_gizmos.rs"]
+mod editor_gizmos;
+#[cfg(feature = "editor")]
+pub use editor_gizmos::editor_gizmo_transforms;
 
 #[rustfmt::skip]
 const OPENGL_TO_WGPU_MATRIX: Matrix4<f32> = Matrix4::from_cols(
@@ -339,25 +342,6 @@ struct DrawItem {
     sort_position: Vector3<f32>,
 }
 
-#[derive(Clone)]
-struct GizmoModels {
-    perspective: Rc<Model>,
-    orthographic: Rc<Model>,
-    light: Rc<Model>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GizmoKind {
-    PerspectiveCamera,
-    OrthographicCamera,
-    Light,
-}
-
-struct SceneGizmo {
-    kind: GizmoKind,
-    transform: Matrix4<f32>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MaterialPipelineState {
     cull_mode: CullMode,
@@ -513,8 +497,10 @@ pub struct Renderer {
     wireframe_enabled: bool,
     wireframe_overlay_enabled: bool,
     collider_view_enabled: bool,
+    #[cfg(feature = "editor")]
     gizmos_enabled: bool,
-    gizmo_models: Option<GizmoModels>,
+    #[cfg(feature = "editor")]
+    gizmo_models: Option<editor_gizmos::GizmoModels>,
     chunk_render_distance: u32,
     fxaa_pipeline: wgpu::RenderPipeline,
     fxaa_bind_group_layout: wgpu::BindGroupLayout,
@@ -968,7 +954,9 @@ impl Renderer {
             wireframe_enabled: false,
             wireframe_overlay_enabled: false,
             collider_view_enabled: false,
+            #[cfg(feature = "editor")]
             gizmos_enabled: true,
+            #[cfg(feature = "editor")]
             gizmo_models: None,
             chunk_render_distance: 0,
             fxaa_pipeline,
@@ -1057,13 +1045,23 @@ impl Renderer {
         self.collider_view_enabled = enabled;
     }
 
+    #[cfg(feature = "editor")]
     pub fn gizmos_enabled(&self) -> bool {
         self.gizmos_enabled
     }
 
+    #[cfg(not(feature = "editor"))]
+    pub fn gizmos_enabled(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "editor")]
     pub fn set_gizmos_enabled(&mut self, enabled: bool) {
         self.gizmos_enabled = enabled;
     }
+
+    #[cfg(not(feature = "editor"))]
+    pub fn set_gizmos_enabled(&mut self, _enabled: bool) {}
 
     pub fn set_chunk_render_distance(&mut self, distance: u32) {
         self.chunk_render_distance = distance;
@@ -1697,19 +1695,22 @@ impl Renderer {
             }
         }
 
+        #[cfg(feature = "editor")]
         if self.gizmos_enabled
             && self.gizmo_models.is_none()
             && viewports
                 .iter()
-                .any(|viewport| is_editor_gizmo_viewport(&viewport.root))
+                .any(|viewport| editor_gizmos::is_editor_gizmo_viewport(&viewport.root))
         {
-            self.gizmo_models = Some(create_gizmo_models(
+            self.gizmo_models = Some(editor_gizmos::create_gizmo_models(
                 &self.device,
                 &self.queue,
                 &self.texture_bind_group_layout,
             )?);
         }
+        #[cfg(feature = "editor")]
         let gizmo_models = self.gizmo_models.clone();
+        #[cfg(feature = "editor")]
         let gizmos_enabled = self.gizmos_enabled;
         let default_background = self.clear_color;
         let mut draw_items = Vec::new();
@@ -1755,15 +1756,20 @@ impl Renderer {
             }
             viewport.draw_items = start..draw_items.len();
 
-            let editor_gizmos = gizmos_enabled && is_editor_gizmo_viewport(&viewport.root);
-            if collider_view_enabled || editor_gizmos {
+            #[cfg(feature = "editor")]
+            let editor_gizmo_viewport = editor_gizmos::is_editor_gizmo_viewport(&viewport.root);
+            #[cfg(feature = "editor")]
+            let draw_editor_gizmos = gizmos_enabled && editor_gizmo_viewport;
+            #[cfg(not(feature = "editor"))]
+            let draw_editor_gizmos = false;
+            if collider_view_enabled || draw_editor_gizmos {
                 let collider_start = draw_items.len();
                 for (root, parent_transform, parent_transform_2d) in &roots {
-                    let modes: &[CameraMode] = if is_editor_gizmo_viewport(&viewport.root) {
-                        &[CameraMode::TwoD, CameraMode::ThreeD]
-                    } else {
-                        std::slice::from_ref(&viewport.camera.mode)
-                    };
+                    #[cfg(feature = "editor")]
+                    let modes =
+                        editor_gizmos::collider_modes(editor_gizmo_viewport, &viewport.camera.mode);
+                    #[cfg(not(feature = "editor"))]
+                    let modes: &[CameraMode] = std::slice::from_ref(&viewport.camera.mode);
                     if collider_view_enabled {
                         for mode in modes {
                             collect_collider_draw_items_with_scope(
@@ -1781,45 +1787,20 @@ impl Renderer {
                             )?;
                         }
                     }
-                    if editor_gizmos {
-                        let mut gizmos = Vec::new();
-                        collect_scene_gizmos(
-                            root,
-                            *parent_transform,
-                            *parent_transform_2d,
-                            viewport.camera.position,
-                            chunk_render_distance,
-                            true,
-                            skip_nested_viewports,
-                            &mut gizmos,
-                        );
-                        let models = gizmo_models
+                }
+                #[cfg(feature = "editor")]
+                if draw_editor_gizmos {
+                    editor_gizmos::append_draw_items(
+                        &roots,
+                        viewport.camera.position,
+                        chunk_render_distance,
+                        skip_nested_viewports,
+                        &frustum,
+                        gizmo_models
                             .as_ref()
-                            .expect("editor gizmo models initialized");
-                        for gizmo in gizmos {
-                            let (model, color) = match gizmo.kind {
-                                GizmoKind::PerspectiveCamera => (&models.perspective, CAMERAGIZMO),
-                                GizmoKind::OrthographicCamera => {
-                                    (&models.orthographic, CAMERAGIZMO)
-                                }
-                                GizmoKind::Light => (&models.light, LIGHTGIZMO),
-                            };
-                            if is_visible(&model.bounds, gizmo.transform, &frustum) {
-                                draw_items.push(DrawItem {
-                                    model: Rc::clone(model),
-                                    instance: InstanceRaw::from_world_transform(
-                                        gizmo.transform,
-                                        color,
-                                    ),
-                                    material_keys: Vec::new(),
-                                    sort_position: transform_position(
-                                        gizmo.transform,
-                                        model.bounds.center,
-                                    ),
-                                });
-                            }
-                        }
-                    }
+                            .expect("editor gizmo models initialized"),
+                        &mut draw_items,
+                    );
                 }
                 viewport.collider_draw_items = collider_start..draw_items.len();
             }
@@ -2997,50 +2978,6 @@ fn world_transform_2d(parent: ChunkAwareTransform, object: &Object) -> ChunkAwar
     }
 }
 
-/// Returns editor manipulation transforms relative to the camera without flattening chunk positions.
-pub fn editor_gizmo_transforms(
-    object: &Object,
-    camera: &Object,
-    is_2d: bool,
-) -> Option<(Matrix4<f32>, Matrix3<f32>, Matrix3<f32>)> {
-    fn hierarchy(object: &Object, is_2d: bool, include_object: bool) -> ChunkAwareTransform {
-        let mut objects = Vec::new();
-        let mut current = if include_object {
-            Some(object.clone_handle())
-        } else {
-            object.parent()
-        };
-        while let Some(object) = current {
-            current = object.parent();
-            objects.push(object);
-        }
-        objects
-            .into_iter()
-            .rev()
-            .fold(ChunkAwareTransform::identity(), |parent, object| {
-                if is_2d {
-                    world_transform_2d(parent, &object)
-                } else {
-                    world_transform_3d(parent, &object)
-                }
-            })
-    }
-
-    let parent = hierarchy(object, is_2d, false);
-    let world = if is_2d {
-        world_transform_2d(parent, object)
-    } else {
-        world_transform_3d(parent, object)
-    };
-    let camera = hierarchy(camera, false, true);
-    camera.linear.invert()?;
-    Some((
-        world.matrix_relative_to(camera.position),
-        parent.linear,
-        camera.linear,
-    ))
-}
-
 fn viewport_pixels(width: u32, height: u32) -> Option<[u32; 4]> {
     (width > 0 && height > 0).then_some([0, 0, width, height])
 }
@@ -3937,203 +3874,6 @@ fn collect_collider_draw_items_with_scope(
     Ok(())
 }
 
-fn is_editor_gizmo_viewport(object: &Object) -> bool {
-    object
-        .component_status::<EditorGizmoViewport>()
-        .is_some_and(|status| status.is_active())
-}
-
-fn collect_scene_gizmos(
-    object: &Object,
-    parent_3d: ChunkAwareTransform,
-    parent_2d: ChunkAwareTransform,
-    camera_position: ChunkPosition3D,
-    chunk_render_distance: u32,
-    root: bool,
-    skip_nested_viewports: bool,
-    gizmos: &mut Vec<SceneGizmo>,
-) {
-    if is_editor_gizmo_viewport(object)
-        || (skip_nested_viewports && !root && has_active_viewport(object))
-    {
-        return;
-    }
-
-    let world_3d = world_transform_3d(parent_3d, object);
-    let world_2d = world_transform_2d(parent_2d, object);
-    if object
-        .component_status::<Camera>()
-        .is_some_and(|status| status.is_active())
-        && let Some(camera) = object.get_component::<Camera>()
-    {
-        let (world, kind, half_height) = match camera.mode() {
-            CameraMode::TwoD => (
-                world_2d,
-                GizmoKind::OrthographicCamera,
-                camera.orthographic_size() * 0.5,
-            ),
-            CameraMode::ThreeD => (
-                world_3d,
-                GizmoKind::PerspectiveCamera,
-                (camera.fov_y_degrees().to_radians() * 0.5).tan(),
-            ),
-        };
-        if world
-            .position
-            .is_within_chunk_render_distance(camera_position, chunk_render_distance)
-        {
-            gizmos.push(SceneGizmo {
-                kind,
-                transform: world.matrix_relative_to(camera_position)
-                    * Matrix4::from_nonuniform_scale(
-                        half_height * camera.aspect_ratio(),
-                        half_height,
-                        1.0,
-                    ),
-            });
-        }
-    }
-    if object
-        .component_status::<Light>()
-        .is_some_and(|status| status.is_active())
-        && let Some(light) = object.get_component::<Light>()
-        && light.light_type() != LightType::Ambient
-        && world_3d
-            .position
-            .is_within_chunk_render_distance(camera_position, chunk_render_distance)
-    {
-        gizmos.push(SceneGizmo {
-            kind: GizmoKind::Light,
-            transform: world_3d.matrix_relative_to(camera_position),
-        });
-    }
-    for child in object.children() {
-        collect_scene_gizmos(
-            &child,
-            world_3d,
-            world_2d,
-            camera_position,
-            chunk_render_distance,
-            false,
-            skip_nested_viewports,
-            gizmos,
-        );
-    }
-}
-
-fn create_gizmo_models(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
-) -> Result<GizmoModels> {
-    fn line_model(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        positions: &[[f32; 3]],
-        indices: &[u32],
-    ) -> Result<Rc<Model>> {
-        let mut model = resources::create_primitive_model(
-            PrimitiveShape::new(PrimitiveKind::Cube, [1.0; 3]),
-            device,
-            queue,
-            layout,
-        )?;
-        let vertices: Vec<ModelVertex> = positions
-            .iter()
-            .map(|&position| ModelVertex {
-                position,
-                ..ModelVertex::zeroed()
-            })
-            .collect();
-        let mesh = &mut model.meshes[0];
-        mesh.vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Gizmo vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        mesh.wireframe_index_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Gizmo line indices"),
-                contents: bytemuck::cast_slice(indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-        mesh.num_wireframe_elements = indices.len() as u32;
-        model.bounds = BoundingSphere::from_positions(positions.iter().copied().map(Vector3::from));
-        Ok(Rc::new(model))
-    }
-
-    let push_neg_z_arrow = |positions: &mut Vec<[f32; 3]>,
-                            indices: &mut Vec<u32>,
-                            shaft_len: f32,
-                            tip_len: f32,
-                            head_radius: f32| {
-        let base = positions.len() as u32;
-        positions.extend_from_slice(&[
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, -(shaft_len + tip_len)],
-            [head_radius, 0.0, -shaft_len],
-            [-head_radius, 0.0, -shaft_len],
-            [0.0, head_radius, -shaft_len],
-            [0.0, -head_radius, -shaft_len],
-        ]);
-        indices.extend_from_slice(&[
-            base,
-            base + 1,
-            base + 1,
-            base + 2,
-            base + 1,
-            base + 3,
-            base + 1,
-            base + 4,
-            base + 1,
-            base + 5,
-        ]);
-    };
-
-    // Perspective frustum + -Z position arrow.
-    let mut persp_positions = vec![
-        [-1.0, -1.0, -1.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, -1.0],
-        [-1.0, 1.0, -1.0],
-        [0.0, 0.0, 0.0],
-    ];
-    let mut persp_indices = vec![0, 1, 1, 2, 2, 3, 3, 0, 4, 0, 4, 1, 4, 2, 4, 3];
-    push_neg_z_arrow(&mut persp_positions, &mut persp_indices, 0.75, 0.18, 0.08);
-    let perspective = line_model(device, queue, layout, &persp_positions, &persp_indices)?;
-
-    // Orthographic frame + -Z position arrow.
-    let mut ortho_positions = vec![
-        [-1.0, -1.0, 0.0],
-        [1.0, -1.0, 0.0],
-        [1.0, 1.0, 0.0],
-        [-1.0, 1.0, 0.0],
-    ];
-    let mut ortho_indices = vec![0, 1, 1, 2, 2, 3, 3, 0];
-    push_neg_z_arrow(&mut ortho_positions, &mut ortho_indices, 0.75, 0.18, 0.08);
-    let orthographic = line_model(device, queue, layout, &ortho_positions, &ortho_indices)?;
-
-    // Light hub + -Z direction arrow.
-    let mut light_positions = vec![
-        [-0.3, 0.0, 0.0],
-        [0.3, 0.0, 0.0],
-        [0.0, -0.3, 0.0],
-        [0.0, 0.3, 0.0],
-        [0.0, 0.0, -0.3],
-        [0.0, 0.0, 0.3],
-    ];
-    let mut light_indices = vec![0, 1, 2, 3, 4, 5];
-    push_neg_z_arrow(&mut light_positions, &mut light_indices, 1.32, 0.28, 0.14);
-    let light = line_model(device, queue, layout, &light_positions, &light_indices)?;
-
-    Ok(GizmoModels {
-        perspective,
-        orthographic,
-        light,
-    })
-}
-
 fn collider_offset_transform_2d(collider: Collider2D) -> Matrix4<f32> {
     let offset = collider.offset_position();
     Matrix4::from_translation(Vector3::new(offset[0], offset[1], 0.0))
@@ -4233,6 +3973,8 @@ fn material_asset_key(material: &MaterialSettings) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "editor")]
+    use crate::core::components::viewport::EditorGizmoViewport;
 
     #[test]
     fn fps_accumulator_reports_interval_statistics() {
@@ -4418,6 +4160,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg(feature = "editor")]
     #[test]
     #[ignore = "requires a working X11 display and GPU"]
     #[allow(deprecated)]
@@ -5133,6 +4876,7 @@ mod tests {
         assert_eq!(rectangle.dimensions(), [4.0, 6.0, 0.001]);
     }
 
+    #[cfg(feature = "editor")]
     #[test]
     fn editor_gizmo_transform_keeps_large_chunks_camera_relative() {
         let mut scene = Scene::new();
@@ -5156,6 +4900,7 @@ mod tests {
         assert!((world.w.x - 4.0).abs() < 0.001);
     }
 
+    #[cfg(feature = "editor")]
     #[test]
     fn editor_gizmos_follow_hierarchy_and_exclude_the_editor_camera() {
         let mut scene = Scene::new();
@@ -5194,7 +4939,7 @@ mod tests {
         let origin = ChunkPosition3D::from_3d(&origin_transform);
         let mut gizmos = Vec::new();
         for root in scene.objects() {
-            collect_scene_gizmos(
+            editor_gizmos::collect_scene_gizmos(
                 &root,
                 ChunkAwareTransform::identity(),
                 ChunkAwareTransform::identity(),
@@ -5206,34 +4951,35 @@ mod tests {
             );
         }
 
-        assert!(is_editor_gizmo_viewport(&editor));
-        assert!(!is_editor_gizmo_viewport(&parent));
+        assert!(editor_gizmos::is_editor_gizmo_viewport(&editor));
+        assert!(!editor_gizmos::is_editor_gizmo_viewport(&parent));
         let camera_gizmo = gizmos
             .iter()
-            .find(|gizmo| gizmo.kind == GizmoKind::PerspectiveCamera)
+            .find(|gizmo| gizmo.kind == editor_gizmos::GizmoKind::PerspectiveCamera)
             .unwrap();
         assert_eq!(camera_gizmo.transform.w.x, 5.0);
         assert_eq!(
             gizmos
                 .iter()
-                .filter(|gizmo| gizmo.kind == GizmoKind::PerspectiveCamera)
+                .filter(|gizmo| gizmo.kind == editor_gizmos::GizmoKind::PerspectiveCamera)
                 .count(),
             1
         );
         assert_eq!(
             gizmos
                 .iter()
-                .filter(|gizmo| gizmo.kind == GizmoKind::Light)
+                .filter(|gizmo| gizmo.kind == editor_gizmos::GizmoKind::Light)
                 .count(),
             1
         );
         assert!(
             gizmos
                 .iter()
-                .any(|gizmo| gizmo.kind == GizmoKind::OrthographicCamera)
+                .any(|gizmo| gizmo.kind == editor_gizmos::GizmoKind::OrthographicCamera)
         );
     }
 
+    #[cfg(feature = "editor")]
     #[test]
     fn scene_gizmos_respect_nested_viewport_scope() {
         let mut scene = Scene::new();
@@ -5246,7 +4992,7 @@ mod tests {
         let mut gizmos = Vec::new();
         for skip_nested in [true, false] {
             gizmos.clear();
-            collect_scene_gizmos(
+            editor_gizmos::collect_scene_gizmos(
                 &root,
                 ChunkAwareTransform::identity(),
                 ChunkAwareTransform::identity(),

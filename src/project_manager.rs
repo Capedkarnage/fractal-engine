@@ -1,10 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
-use engine::{
+use fractal_engine_runtime::{
     Game, ProjectSettings, SimulationState, StartupScene, WindowSettings, egui,
     theme::{ERROR, LIGHTACCENT},
 };
@@ -84,7 +85,7 @@ fn save_recent(path: &Path, projects: &[PathBuf]) -> Result<()> {
         .context("Recent projects path has no parent")?;
     fs::create_dir_all(parent).context("Cannot create the project manager settings directory")?;
     let serialized = ron::ser::to_string_pretty(projects, ron::ser::PrettyConfig::default())?;
-    engine::core::file_io::write_atomic(path, serialized.as_bytes())
+    fractal_engine_runtime::core::file_io::write_atomic(path, serialized.as_bytes())
         .context("Cannot save the recent projects list")
 }
 
@@ -332,7 +333,7 @@ impl Game for ProjectManager {
         self.quit
     }
 
-    fn egui_ui(&mut self, ui: &mut egui::Ui, _scene: &engine::core::scene::Scene) {
+    fn egui_ui(&mut self, ui: &mut egui::Ui, _scene: &fractal_engine_runtime::core::scene::Scene) {
         let ctx = ui.ctx().clone();
         let mut action: Option<Action> = None;
 

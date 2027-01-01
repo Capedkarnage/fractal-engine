@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::{
     any::Any,
     cell::{Ref, RefCell, RefMut},

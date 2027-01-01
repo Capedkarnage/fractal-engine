@@ -1,9 +1,19 @@
 [package]
-name = "engine"
+name = "fractal-engine-runtime"
 version = "0.1.0"
+description = "Fractal Engine Runtime"
 edition = "2024"
 build = "src/build.rs"
-default-run = "engine"
+default-run = "fractal-editor"
+
+[features]
+default = []
+editor = ["dep:serde_json"]
+
+[[bin]]
+name = "fractal-editor"
+path = "src/main.rs"
+required-features = ["editor"]
 
 [workspace]
 members = ["script-library", "tests/script-library"]
@@ -11,10 +21,12 @@ default-members = ["."]
 resolver = "2"
 
 [lib]
+name = "fractal_engine_runtime"
 crate-type = ["rlib", "dylib"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
 ron = "0.12"
 typetag = "0.2"
 tobj = { version = "3.2", default-features = false, features = ["async"]}

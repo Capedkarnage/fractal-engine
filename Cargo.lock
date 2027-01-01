@@ -617,37 +617,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "cgmath",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "env_logger",
- "flate2",
- "fs_extra",
- "image",
- "libloading",
- "log",
- "native-dialog",
- "pollster",
- "rapier2d",
- "rapier3d",
- "reqwest",
- "ron",
- "serde",
- "tobj",
- "trash",
- "typetag",
- "uuid",
- "wgpu",
- "winit",
-]
-
-[[package]]
 name = "env_home"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -862,12 +831,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8866fac38f53fc87fa3ae1b09ddd723e0482f8fa74323518b4c59df2c55a00a"
 
 [[package]]
+name = "fractal-engine-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cgmath",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "env_logger",
+ "flate2",
+ "fs_extra",
+ "image",
+ "libloading",
+ "log",
+ "native-dialog",
+ "pollster",
+ "rapier2d",
+ "rapier3d",
+ "reqwest",
+ "ron",
+ "serde",
+ "serde_json",
+ "tobj",
+ "trash",
+ "typetag",
+ "uuid",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "fractal-script-fixture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "cgmath",
- "engine",
+ "fractal-engine-runtime",
  "fs_extra",
  "ron",
  "serde",
@@ -883,8 +884,8 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
- "engine",
  "env_logger",
+ "fractal-engine-runtime",
  "fs_extra",
  "image",
  "libloading",

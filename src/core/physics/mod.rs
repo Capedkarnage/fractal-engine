@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 mod components;
 mod world2d;
 mod world3d;

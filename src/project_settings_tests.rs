@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 use super::*;
 use crate::core::render::AntiAliasing;
 use winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11, window::Window};

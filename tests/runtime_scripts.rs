@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: MPL-2.0
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::{path::Path, process::Command, time::Duration};
 
-use engine::core::{
+use fractal_engine_runtime::core::{
     components::{script_runtime, ui::EguiWidget},
     scene::{ComponentType, Scene},
     transform::Transform3D,
@@ -46,8 +47,12 @@ fn project_scripts_compile_and_register_as_components() {
 }
 
 fn build_fixture(project_root: &Path, factor: &str) {
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "-p", "fractal-script-fixture", "--lib"])
+    let mut command = Command::new(env!("CARGO"));
+    command.args(["build", "-p", "fractal-script-fixture", "--lib"]);
+    if cfg!(feature = "editor") {
+        command.args(["--features", "fractal-script-fixture/editor"]);
+    }
+    let status = command
         .args(script_runtime::compile_profile_args())
         .env("FRACTAL_TEST_FACTOR", factor)
         .current_dir(project_root)

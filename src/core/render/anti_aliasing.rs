@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 /// Anti-aliasing technique used by the renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AntiAliasing {

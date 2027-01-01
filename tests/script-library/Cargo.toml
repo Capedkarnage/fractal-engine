@@ -4,11 +4,14 @@ version = "0.1.0"
 edition = "2024"
 build = "build.rs"
 
+[features]
+editor = ["fractal-engine-runtime/editor"]
+
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-engine = { path = "../.." }
+fractal-engine-runtime = { path = "../..", default-features = false }
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 cgmath = "0.18"

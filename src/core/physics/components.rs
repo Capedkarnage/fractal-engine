@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::any::Any;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "editor")]
+use crate::core::scene::ComponentField;
 use crate::core::{
     scene::Object,
-    scene::{Component, ComponentField, ComponentType},
+    scene::{Component, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -129,6 +132,7 @@ impl Component for Collider2D {
         vec![ComponentType::of::<Transform3D>()]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Collider", |ui| {
             crate::core::components::ui::component_properties::draw_collider_2d(ui, self, 0);
@@ -248,6 +252,7 @@ impl Component for Collider3D {
         vec![ComponentType::of::<Transform2D>()]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Collider", |ui| {
             crate::core::components::ui::component_properties::draw_collider_3d(ui, self, 0);
@@ -334,6 +339,7 @@ impl Component for RigidBody2D {
         ]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Physics", |ui| {
             crate::core::components::ui::component_properties::draw_rigid_body_2d(ui, self);
@@ -446,6 +452,7 @@ impl Component for RigidBody3D {
         ]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Physics", |ui| {
             crate::core::components::ui::component_properties::draw_rigid_body_3d(ui, self);

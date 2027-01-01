@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 pub mod camera;
 pub mod light;
 pub mod material;

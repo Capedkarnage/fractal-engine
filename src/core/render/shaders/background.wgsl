@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 struct Background {
     color: vec4<f32>,
 }

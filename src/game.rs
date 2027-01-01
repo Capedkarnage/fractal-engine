@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -55,6 +56,11 @@ pub enum EditorCommand {
     },
     /// Restore a previous editor scene state without changing the scene source.
     UndoScene {
+        serialized: String,
+        preserved_roots: Vec<Object>,
+    },
+    /// Restore the next editor scene state after an undo.
+    RedoScene {
         serialized: String,
         preserved_roots: Vec<Object>,
     },
@@ -200,7 +206,11 @@ impl ProjectSettings {
     pub fn for_game<G: Game>() -> Self {
         Self {
             name: "My Fractal Engine Game".to_string(),
-            startup_scene: StartupScene::GameDefault,
+            startup_scene: if G::DEFAULT_SCENE_PATH.is_some() {
+                StartupScene::GameDefault
+            } else {
+                StartupScene::None
+            },
             window: G::DEFAULT_WINDOW_SETTINGS,
             anti_aliasing: G::ANTI_ALIASING,
             chunk_size_2d: Self::default_chunk_size(G::CHUNK_SIZE_2D),
@@ -256,33 +266,54 @@ impl ProjectSettings {
     /// Loads and validates settings if the file exists.
     pub fn load_optional(path: impl AsRef<std::path::Path>) -> Result<Option<Self>> {
         let path = path.as_ref();
-        let settings = match std::fs::read_to_string(path) {
-            Ok(text) => ron::de::from_str::<Self>(&text)
-                .with_context(|| format!("Cannot parse project settings '{}'", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(path) {
-                    Err(metadata_error)
-                        if metadata_error.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        return Ok(None);
-                    }
-                    Err(metadata_error) => {
-                        return Err(metadata_error).with_context(|| {
-                            format!("Cannot inspect project settings '{}'", path.display())
-                        });
-                    }
-                    Ok(_) => {
-                        return Err(error).with_context(|| {
-                            format!("Cannot read project settings '{}'", path.display())
-                        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let packaged_text = if crate::core::resource_pack::mounted()
+            && path.file_name() == Some(std::ffi::OsStr::new(Self::FILE_NAME))
+        {
+            Some(
+                crate::core::resource_pack::read_project_text(std::path::Path::new(
+                    Self::FILE_NAME,
+                ))
+                .context("Cannot read packaged project settings")?,
+            )
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let packaged_text: Option<String> = None;
+        let text = if let Some(text) = packaged_text {
+            text
+        } else {
+            match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::symlink_metadata(path) {
+                        Err(metadata_error)
+                            if metadata_error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            return Ok(None);
+                        }
+                        Err(metadata_error) => {
+                            return Err(metadata_error).with_context(|| {
+                                format!("Cannot inspect project settings '{}'", path.display())
+                            });
+                        }
+                        Ok(_) => {
+                            return Err(error).with_context(|| {
+                                format!("Cannot read project settings '{}'", path.display())
+                            });
+                        }
                     }
                 }
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Cannot read project settings '{}'", path.display()));
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Cannot read project settings '{}'", path.display())
+                    });
+                }
             }
         };
+        let settings = ron::de::from_str::<Self>(&text)
+            .with_context(|| format!("Cannot parse project settings '{}'", path.display()))?;
         settings
             .validate()
             .with_context(|| format!("Invalid project settings '{}'", path.display()))?;
@@ -292,6 +323,12 @@ impl ProjectSettings {
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         self.validate()?;
         let path = path.as_ref();
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::core::resource_pack::mounted()
+            && path.file_name() == Some(std::ffi::OsStr::new(Self::FILE_NAME))
+        {
+            anyhow::bail!("Packaged project settings are read-only");
+        }
         let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::new())?;
         crate::core::file_io::write_atomic(path, text.as_bytes())
             .with_context(|| format!("Cannot save project settings '{}'", path.display()))
@@ -317,7 +354,7 @@ pub struct FrameDiagnostics {
 /// such as collision notifications.
 pub trait Game: 'static {
     /// Title of the native game window.
-    const WINDOW_TITLE: &'static str = "Fractal Engine";
+    const WINDOW_TITLE: &'static str = "Fractal Engine Runtime";
     /// Optional default scene resource loaded by the engine before `initialize`.
     const DEFAULT_SCENE_PATH: Option<&'static str> = None;
     /// Anti-aliasing mode selected by the engine during startup.
@@ -440,7 +477,7 @@ mod tests {
     #[test]
     fn project_settings_default_to_the_game_configuration() {
         let settings = ProjectSettings::for_game::<ConfiguredGame>();
-        assert_eq!(settings.startup_scene, StartupScene::GameDefault);
+        assert_eq!(settings.startup_scene, StartupScene::None);
         assert_eq!(settings.window, WindowSettings::fullscreen(800, 600));
         assert_eq!(settings.anti_aliasing, AntiAliasing::Fxaa);
         assert_eq!(
@@ -451,6 +488,24 @@ mod tests {
         assert_eq!(settings.fixed_update_hz, 120);
         assert_eq!(settings.gravity_2d, [0.0, -9.81]);
         assert_eq!(settings.gravity_3d, [0.0, -9.81, 0.0]);
+    }
+
+    #[test]
+    fn game_configured_default_scene_remains_supported() {
+        struct GameWithDefaultScene;
+
+        impl Game for GameWithDefaultScene {
+            const DEFAULT_SCENE_PATH: Option<&'static str> = Some("main.fscn");
+        }
+
+        assert_eq!(
+            ProjectSettings::for_game::<GameWithDefaultScene>().startup_scene,
+            StartupScene::GameDefault
+        );
+        assert_eq!(
+            ron::from_str::<StartupScene>("GameDefault").unwrap(),
+            StartupScene::GameDefault
+        );
     }
 
     #[test]

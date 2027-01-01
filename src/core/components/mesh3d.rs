@@ -1,12 +1,15 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::rc::Rc;
 
 use cgmath::{Vector2, Vector3};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "editor")]
+use crate::core::scene::ComponentField;
 use crate::core::{
     components::material::Material,
     render::Model,
-    scene::{Component, ComponentField, ComponentType},
+    scene::{Component, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -213,6 +216,7 @@ impl Component for Mesh3D {
         vec![ComponentType::of::<Transform2D>()]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom_with_change("Mesh", |ui| {
             crate::core::components::ui::component_properties::draw_mesh(ui, self, 0)

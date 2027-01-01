@@ -1,7 +1,14 @@
+// SPDX-License-Identifier: MPL-2.0
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
 use crate::core::scene::{Component, ComponentField, Object, ObjectReference};
+
+#[cfg(feature = "editor")]
+#[path = "../editor_gizmo_viewport.rs"]
+mod editor_gizmo_viewport;
+#[cfg(feature = "editor")]
+pub use editor_gizmo_viewport::EditorGizmoViewport;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Viewport {
@@ -82,21 +89,6 @@ pub struct ViewportScene;
 
 #[typetag::serde(name = "engine.viewport_scene")]
 impl Component for ViewportScene {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-#[doc(hidden)]
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct EditorGizmoViewport;
-
-#[typetag::serde(name = "engine.editor_gizmo_viewport")]
-impl Component for EditorGizmoViewport {
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use anyhow::Result;
 use cgmath::{InnerSpace, Quaternion, Rad, Rotation, Rotation3, Vector2, Vector3};
-use engine::{
+use fractal_engine_runtime::{
     EditorCommand, EditorObjectKind, Game, ProjectSettings, RenderMode, SimulationState,
     StartupScene, WindowMode, WindowSettings,
     core::{
@@ -459,9 +460,22 @@ struct UndoSnapshot {
     selection: Option<ObjectReference>,
 }
 
+#[derive(Clone, Copy)]
+enum HistoryDirection {
+    Undo,
+    Redo,
+}
+
+struct HistoryRestore {
+    direction: HistoryDirection,
+    target: UndoSnapshot,
+    previous: UndoSnapshot,
+}
+
 struct UndoHistory {
     limit: usize,
     entries: VecDeque<UndoSnapshot>,
+    redo_entries: VecDeque<UndoSnapshot>,
     current: Option<UndoSnapshot>,
     grouping: bool,
 }
@@ -471,6 +485,7 @@ impl Default for UndoHistory {
         Self {
             limit: 64,
             entries: VecDeque::new(),
+            redo_entries: VecDeque::new(),
             current: None,
             grouping: false,
         }
@@ -483,10 +498,14 @@ impl UndoHistory {
         while self.entries.len() > self.limit {
             self.entries.pop_front();
         }
+        while self.redo_entries.len() > self.limit {
+            self.redo_entries.pop_front();
+        }
     }
 
     fn reset(&mut self, snapshot: UndoSnapshot) {
         self.entries.clear();
+        self.redo_entries.clear();
         self.current = Some(snapshot);
         self.grouping = false;
     }
@@ -494,6 +513,7 @@ impl UndoHistory {
     fn observe(&mut self, snapshot: UndoSnapshot, interacting: bool) {
         if let Some(current) = &mut self.current {
             if current.serialized != snapshot.serialized {
+                self.redo_entries.clear();
                 if !self.grouping {
                     self.entries.push_back(current.clone());
                     while self.entries.len() > self.limit {
@@ -612,7 +632,10 @@ fn update_config(
     change(&mut config);
     std::fs::create_dir_all(directory)?;
     let text = ron::ser::to_string_pretty(&config, ron::ser::PrettyConfig::default())?;
-    engine::core::file_io::write_atomic(&directory.join("editor.fdat"), text.as_bytes())?;
+    fractal_engine_runtime::core::file_io::write_atomic(
+        &directory.join("editor.fdat"),
+        text.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -694,8 +717,8 @@ struct EngineEditor {
     restore_render_options: bool,
     startup_scene_error: Option<String>,
     undo_history: UndoHistory,
-    undo_in_flight: Option<UndoSnapshot>,
-    undo_restored: bool,
+    undo_in_flight: Option<HistoryRestore>,
+    history_restored: bool,
     undo_interacting: bool,
     undo_reset_after_load: bool,
     undo_resume_after_play: bool,
@@ -703,6 +726,7 @@ struct EngineEditor {
     undo_tracking_error: Option<String>,
     editor_settings_open: Rc<Cell<bool>>,
     requested_undo: Rc<Cell<bool>>,
+    requested_redo: Rc<Cell<bool>>,
     config_dir: PathBuf,
 }
 
@@ -733,6 +757,7 @@ impl EngineEditor {
                     self.undo_tracking_error = Some(message);
                 }
                 self.undo_history.entries.clear();
+                self.undo_history.redo_entries.clear();
                 self.undo_history.current = None;
                 self.undo_history.grouping = false;
                 None
@@ -753,6 +778,14 @@ impl EngineEditor {
     }
 
     fn request_undo(&mut self, scene: &Scene) {
+        self.request_history_restore(scene, HistoryDirection::Undo);
+    }
+
+    fn request_redo(&mut self, scene: &Scene) {
+        self.request_history_restore(scene, HistoryDirection::Redo);
+    }
+
+    fn request_history_restore(&mut self, scene: &Scene, direction: HistoryDirection) {
         if self.simulation_state.get() != SimulationState::Stopped
             || self.play_snapshot.is_some()
             || self.undo_in_flight.is_some()
@@ -765,24 +798,40 @@ impl EngineEditor {
                 .iter()
                 .any(|command| !matches!(command, EditorCommand::ToggleRenderMode(_)))
         {
-            self.set_status("Wait for the current operation to finish before undoing.");
+            self.set_status("Wait for the current operation to finish before changing history.");
             return;
         }
         self.observe_undo(scene, false);
         if self.undo_tracking_error.is_some() {
             return;
         }
-        let Some(snapshot) = self.undo_history.entries.back().cloned() else {
-            self.set_status("Nothing to undo.");
+        let (target, action_name) = match direction {
+            HistoryDirection::Undo => (self.undo_history.entries.back(), "undo"),
+            HistoryDirection::Redo => (self.undo_history.redo_entries.back(), "redo"),
+        };
+        let Some(target) = target.cloned() else {
+            self.set_status(format!("Nothing to {action_name}."));
             return;
         };
-        self.pending_commands
-            .borrow_mut()
-            .push(EditorCommand::UndoScene {
-                serialized: snapshot.serialized.clone(),
+        let Some(previous) = self.undo_history.current.clone() else {
+            self.set_status("Scene history is unavailable.");
+            return;
+        };
+        self.pending_commands.borrow_mut().push(match direction {
+            HistoryDirection::Undo => EditorCommand::UndoScene {
+                serialized: target.serialized.clone(),
                 preserved_roots: self.editor_roots.clone(),
-            });
-        self.undo_in_flight = Some(snapshot);
+            },
+            HistoryDirection::Redo => EditorCommand::RedoScene {
+                serialized: target.serialized.clone(),
+                preserved_roots: self.editor_roots.clone(),
+            },
+        });
+        self.undo_in_flight = Some(HistoryRestore {
+            direction,
+            target,
+            previous,
+        });
     }
 
     fn draw_editor_settings(&mut self, ui: &mut egui::Ui) {
@@ -999,6 +1048,22 @@ impl EngineEditor {
         undo_button
             .activated()
             .connect(move |_| requested_undo.set(true));
+        let redo_button = Self::add_widget(&mut edit_menu, "Redo", EguiWidget::button("Redo"));
+        let requested_redo = Rc::clone(&self.requested_redo);
+        redo_button
+            .activated()
+            .connect(move |_| requested_redo.set(true));
+
+        let mut window_menu = Self::add_widget(
+            &mut file_group,
+            "Window Menu",
+            EguiWidget::menu_button("Window"),
+        );
+        let extension_button = Self::add_widget(
+            &mut window_menu,
+            "Extensions",
+            EguiWidget::button("Extensions"),
+        );
 
         let save_button =
             Self::add_widget(&mut file_menu, "Save Scene", EguiWidget::button("Save"));
@@ -1015,7 +1080,7 @@ impl EngineEditor {
         });
 
         let settings_button = Self::add_widget(
-            &mut file_menu,
+            &mut edit_menu,
             "Game Settings",
             EguiWidget::button("Game Settings"),
         );
@@ -1025,7 +1090,7 @@ impl EngineEditor {
             .connect(move |_| game_settings_open.set(true));
 
         let editor_settings = Self::add_widget(
-            &mut file_menu,
+            &mut edit_menu,
             "Editor Settings",
             EguiWidget::button("Editor Settings"),
         );
@@ -1343,7 +1408,7 @@ impl EngineEditor {
                 .or_else(|| scene.source_path().map(PathBuf::from));
             let entry = if let Some(path) = path {
                 #[cfg(not(target_arch = "wasm32"))]
-                let text = engine::core::resource_pack::read_project_text(&path)
+                let text = fractal_engine_runtime::core::resource_pack::read_project_text(&path)
                     .map_err(|error| error.to_string());
                 #[cfg(target_arch = "wasm32")]
                 let text = std::fs::read_to_string(&path).map_err(|error| error.to_string());
@@ -2239,24 +2304,26 @@ impl EngineEditor {
                 egui::ScrollArea::vertical()
                     .max_height(max_height)
                     .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Project name");
+                            ui.text_edit_singleline(&mut draft.name);
+                        });
+                        ui.separator();
                         ui.heading("Startup");
                         let mut scene_kind = match &draft.startup_scene {
-                            StartupScene::GameDefault => 0,
-                            StartupScene::None => 1,
-                            StartupScene::File(_) => 2,
+                            StartupScene::GameDefault | StartupScene::None => 0,
+                            StartupScene::File(_) => 1,
                         };
                         let previous_scene_kind = scene_kind;
                         egui::ComboBox::from_id_salt("startup scene kind")
-                            .selected_text(["Game default", "No scene", "Scene file"][scene_kind])
+                            .selected_text(["No scene", "Scene file"][scene_kind])
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut scene_kind, 0, "Game default");
-                                ui.selectable_value(&mut scene_kind, 1, "No scene");
-                                ui.selectable_value(&mut scene_kind, 2, "Scene file");
+                                ui.selectable_value(&mut scene_kind, 0, "No scene");
+                                ui.selectable_value(&mut scene_kind, 1, "Scene file");
                             });
                         if scene_kind != previous_scene_kind {
                             draft.startup_scene = match scene_kind {
-                                0 => StartupScene::GameDefault,
-                                1 => StartupScene::None,
+                                0 => StartupScene::None,
                                 _ => StartupScene::File(self.scene_file_path.clone()),
                             };
                         }
@@ -2579,8 +2646,8 @@ impl EngineEditor {
 impl Game for EngineEditor {
     const WINDOW_TITLE: &'static str = "Fractal Editor";
     const DEFAULT_WINDOW_SETTINGS: WindowSettings = WindowSettings::windowed(1920, 1080);
-    const ANTI_ALIASING: engine::core::render::AntiAliasing =
-        engine::core::render::AntiAliasing::Fxaa;
+    const ANTI_ALIASING: fractal_engine_runtime::core::render::AntiAliasing =
+        fractal_engine_runtime::core::render::AntiAliasing::Fxaa;
 
     fn should_quit(&self) -> bool {
         self.quit
@@ -2650,12 +2717,22 @@ impl Game for EngineEditor {
     fn scene_changed(&mut self, scene: &Scene) {
         let refresh_undo = std::mem::take(&mut self.undo_resume_after_play)
             | std::mem::take(&mut self.undo_refresh_after_settings);
-        if self.undo_restored {
-            self.undo_restored = false;
-            if let Some(snapshot) = self.undo_in_flight.take() {
-                self.undo_history.entries.pop_back();
+        if self.history_restored {
+            self.history_restored = false;
+            if let Some(restore) = self.undo_in_flight.take() {
+                match restore.direction {
+                    HistoryDirection::Undo => {
+                        self.undo_history.entries.pop_back();
+                        self.undo_history.redo_entries.push_back(restore.previous);
+                    }
+                    HistoryDirection::Redo => {
+                        self.undo_history.redo_entries.pop_back();
+                        self.undo_history.entries.push_back(restore.previous);
+                    }
+                }
+                self.undo_history.set_limit(self.undo_history.limit);
                 *self.selected_object.borrow_mut() =
-                    snapshot.selection.as_ref().and_then(|reference| {
+                    restore.target.selection.as_ref().and_then(|reference| {
                         self.editor_roots
                             .first()
                             .and_then(|root| reference.resolve(root))
@@ -2784,9 +2861,9 @@ impl Game for EngineEditor {
             }
             *self.selected_object.borrow_mut() = self.scene_tree_root.clone();
         }
-        if message == "Scene edit undone" {
+        if matches!(message, "Scene edit undone" | "Scene edit redone") {
             if result.is_ok() {
-                self.undo_restored = true;
+                self.history_restored = true;
             } else {
                 self.undo_in_flight = None;
             }
@@ -2807,7 +2884,7 @@ impl Game for EngineEditor {
         _scene: &Scene,
         input: &Input,
         delta: Duration,
-        diagnostics: &engine::FrameDiagnostics,
+        diagnostics: &fractal_engine_runtime::FrameDiagnostics,
     ) {
         let current_render = EditorRenderOptions {
             wireframe: diagnostics.wireframe_enabled,
@@ -2889,23 +2966,28 @@ impl Game for EngineEditor {
             && self.scene_change_in_flight.is_none()
             && self.undo_in_flight.is_none()
             && !asset_dialog_open;
-        let (save_shortcut, rename_shortcut, delete_shortcut, undo_shortcut) = ui.input(|input| {
-            (
-                input.modifiers.ctrl
-                    && !input.modifiers.alt
-                    && !input.modifiers.shift
-                    && input.key_pressed(egui::Key::S),
-                !input.modifiers.any() && input.key_pressed(egui::Key::F2),
-                !input.modifiers.ctrl
-                    && !input.modifiers.alt
-                    && !input.modifiers.command
-                    && input.key_pressed(egui::Key::Delete),
-                (input.modifiers.command || input.modifiers.ctrl)
-                    && !input.modifiers.alt
-                    && !input.modifiers.shift
-                    && input.key_pressed(egui::Key::Z),
-            )
-        });
+        let (save_shortcut, rename_shortcut, delete_shortcut, undo_shortcut, redo_shortcut) = ui
+            .input(|input| {
+                (
+                    input.modifiers.ctrl
+                        && !input.modifiers.alt
+                        && !input.modifiers.shift
+                        && input.key_pressed(egui::Key::S),
+                    !input.modifiers.any() && input.key_pressed(egui::Key::F2),
+                    !input.modifiers.ctrl
+                        && !input.modifiers.alt
+                        && !input.modifiers.command
+                        && input.key_pressed(egui::Key::Delete),
+                    (input.modifiers.command || input.modifiers.ctrl)
+                        && !input.modifiers.alt
+                        && !input.modifiers.shift
+                        && input.key_pressed(egui::Key::Z),
+                    (input.modifiers.command || input.modifiers.ctrl)
+                        && !input.modifiers.alt
+                        && input.modifiers.shift
+                        && input.key_pressed(egui::Key::Z),
+                )
+            });
         if shortcuts_enabled && save_shortcut {
             self.requested_save.set(true);
         }
@@ -2914,6 +2996,9 @@ impl Game for EngineEditor {
             && !ui.ctx().text_edit_focused();
         if editing_shortcuts && undo_shortcut {
             self.requested_undo.set(true);
+        }
+        if editing_shortcuts && redo_shortcut {
+            self.requested_redo.set(true);
         }
         let asset_browser_focused = self
             .file_explorer_widget
@@ -3078,6 +3163,13 @@ impl Game for EngineEditor {
                 self.set_status("Finish the current operation before undoing.");
             }
         }
+        if self.requested_redo.take() {
+            if shortcuts_enabled && !ui.ctx().text_edit_focused() {
+                self.request_redo(scene);
+            } else {
+                self.set_status("Finish the current operation before redoing.");
+            }
+        }
         if self.requested_build.take() {
             self.start_build(false);
         }
@@ -3180,6 +3272,17 @@ impl Game for EngineEditor {
 fn main() -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let engine_root = project_build::find_engine_root()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--standalone-self-check"))
+    {
+        let path = script_runtime::built_library_path(&engine_root);
+        let count = script_runtime::load_library(&engine_root, &path)
+            .map_err(|error| anyhow::anyhow!("Cannot load test scripts: {error}"))?;
+        anyhow::ensure!(count > 0, "Standalone test scripts were not registered");
+        println!("Loaded {count} test script component(s).");
+        return Ok(());
+    }
     #[cfg(target_arch = "wasm32")]
     let engine_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     #[cfg(not(target_arch = "wasm32"))]
@@ -3187,7 +3290,9 @@ fn main() -> Result<()> {
         let mut args = std::env::args_os().skip(1);
         match args.next() {
             None => {
-                return engine::run_without_project_settings(project_manager::ProjectManager::new());
+                return fractal_engine_runtime::run_without_project_settings(
+                    project_manager::ProjectManager::new(),
+                );
             }
             Some(flag) if flag == "--project" => {
                 let path = args
@@ -3238,7 +3343,7 @@ fn main() -> Result<()> {
             editor.set_status(format!("Could not load compiled Rust scripts: {error}"));
         }
     }
-    engine::run(editor)
+    fractal_engine_runtime::run(editor)
 }
 
 #[cfg(test)]
@@ -3251,7 +3356,7 @@ mod tests {
         EngineEditor, FramePerformanceAccumulator, SceneFileAction, component_definitions,
         plan_component_requirements,
     };
-    use engine::core::{
+    use fractal_engine_runtime::core::{
         components::{
             ui::EguiWidget,
             viewport::{Viewport, ViewportScene},
@@ -3259,7 +3364,7 @@ mod tests {
         scene::{ComponentType, Scene},
         transform::Transform3D,
     };
-    use engine::{EditorCommand, Game, ProjectSettings};
+    use fractal_engine_runtime::{EditorCommand, Game, ProjectSettings};
 
     fn undo_snapshot(value: usize) -> super::UndoSnapshot {
         super::UndoSnapshot {
@@ -3309,6 +3414,17 @@ mod tests {
     }
 
     #[test]
+    fn new_scene_edits_clear_the_redo_history() {
+        let mut history = super::UndoHistory::default();
+        history.observe(undo_snapshot(0), false);
+        history.redo_entries.push_back(undo_snapshot(1));
+
+        history.observe(undo_snapshot(2), false);
+
+        assert!(history.redo_entries.is_empty());
+    }
+
+    #[test]
     fn undo_restores_scene_and_selection_and_keeps_history_on_failure() {
         let path = std::env::temp_dir().join(format!("fractal-undo-{}.fscn", uuid::Uuid::new_v4()));
         std::fs::write(&path, "saved scene").unwrap();
@@ -3352,6 +3468,32 @@ mod tests {
         assert!(editor.undo_history.entries.is_empty());
         assert!(editor.undo_history.current.is_some());
         assert!(!editor.scene_has_unsaved_changes(&restored));
+
+        editor.request_redo(&restored);
+        let commands = editor.take_editor_commands();
+        let [
+            EditorCommand::RedoScene {
+                serialized,
+                preserved_roots,
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected a redo command");
+        };
+        let mut redone: Scene = ron::from_str(serialized).unwrap();
+        for root in preserved_roots {
+            assert!(redone.add_root(root.clone_handle()));
+        }
+        editor.editor_command_result("Scene edit redone", Ok(()));
+        editor.scene_changed(&redone);
+        assert_eq!(redone.find_object("Changed").unwrap().name(), "Changed");
+        assert_eq!(
+            editor.selected_object.borrow().as_ref().unwrap().name(),
+            "Changed"
+        );
+        assert!(editor.undo_history.redo_entries.is_empty());
+        assert_eq!(editor.undo_history.entries.len(), 1);
+        assert!(editor.scene_has_unsaved_changes(&redone));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3412,6 +3554,56 @@ mod tests {
         );
         assert!(matches!(editor.take_editor_commands().as_slice(),
             [EditorCommand::UndoScene { serialized, .. }] if serialized.contains("Original")));
+    }
+
+    #[test]
+    fn control_shift_z_queues_redo() {
+        let mut scene = Scene::new();
+        scene.create_object("RedoTarget");
+        let mut editor = EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        editor
+            .undo_history
+            .redo_entries
+            .push_back(editor.undo_history.current.clone().unwrap());
+        let context = egui::Context::default();
+        let frame = |editor: &mut EngineEditor, events| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.egui_ui(ui, &scene),
+            );
+            output.textures_delta.clear();
+        };
+        frame(&mut editor, vec![]);
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        frame(
+            &mut editor,
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+        );
+        assert!(matches!(
+            editor.take_editor_commands().as_slice(),
+            [EditorCommand::RedoScene { serialized, .. }] if serialized.contains("RedoTarget")
+        ));
     }
 
     #[test]
@@ -3954,9 +4146,9 @@ mod tests {
         );
         reopened.update(
             &reopened_scene,
-            &engine::core::input::Input::default(),
+            &fractal_engine_runtime::core::input::Input::default(),
             std::time::Duration::ZERO,
-            &engine::FrameDiagnostics {
+            &fractal_engine_runtime::FrameDiagnostics {
                 wireframe_overlay_enabled: true,
                 gizmos_enabled: true,
                 ..Default::default()
@@ -4353,6 +4545,7 @@ mod tests {
         editor.project_settings_changed(&settings);
         editor.game_settings_open.set(true);
         let draft = editor.draft_game_settings.as_mut().unwrap();
+        draft.name = "Example Game".to_owned();
         draft.fixed_update_hz = 144;
         draft.gravity_3d = [1.0, -4.0, 2.0];
         let expected = draft.clone();
@@ -4362,6 +4555,7 @@ mod tests {
         output.textures_delta.clear();
         let mut output = dialog_frame(&context, &mut editor, Vec::new(), true);
         for label in [
+            "Project name",
             "Startup",
             "Rendering",
             "World and physics",
@@ -4626,7 +4820,14 @@ mod tests {
     fn component_picker_displays_and_adds_loaded_script() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-p", "fractal-script-fixture", "--lib"])
+            .args([
+                "build",
+                "-p",
+                "fractal-script-fixture",
+                "--lib",
+                "--features",
+                "fractal-script-fixture/editor",
+            ])
             .args(super::script_runtime::compile_profile_args())
             .current_dir(root)
             .status()
@@ -4768,7 +4969,8 @@ mod tests {
         );
 
         let incompatible_object = scene.create_object("2D object");
-        incompatible_object.add_component(engine::core::transform::Transform2D::new());
+        incompatible_object
+            .add_component(fractal_engine_runtime::core::transform::Transform2D::new());
         let mesh = definitions
             .iter()
             .find(|definition| definition.name == "Mesh3D")

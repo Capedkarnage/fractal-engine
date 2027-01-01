@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use cgmath::{
     InnerSpace, Matrix3, Matrix4, Quaternion, Rad, Rotation3, SquareMatrix, Vector2, Vector3,
     Vector4,
 };
-use engine::{
+use fractal_engine_runtime::{
     core::{
         components::camera::Camera,
         render::editor_gizmo_transforms,
@@ -602,7 +603,7 @@ impl TransformGizmos {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::core::scene::Scene;
+    use fractal_engine_runtime::core::scene::Scene;
 
     fn drag(
         gizmos: &mut TransformGizmos,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 struct VertexInput {
     @location(0) position: vec2<f32>,
     @location(1) tex_coords: vec2<f32>,

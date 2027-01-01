@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: MPL-2.0
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
+#[cfg(feature = "editor")]
+use crate::core::scene::ComponentField;
 use crate::core::{
-    scene::{Component, ComponentField, ComponentType},
+    scene::{Component, ComponentType},
     transform::{Transform2D, Transform3D},
 };
 
@@ -178,6 +181,7 @@ impl Component for Camera {
         }
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         let camera_ptr: *mut Camera = self;
         vec![ComponentField::custom("Projection", move |ui| {

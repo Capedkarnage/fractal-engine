@@ -1,4 +1,7 @@
-use crate::core::scene::{Component, ComponentField, ComponentType};
+// SPDX-License-Identifier: MPL-2.0
+#[cfg(feature = "editor")]
+use crate::core::scene::ComponentField;
+use crate::core::scene::{Component, ComponentType};
 use cgmath::{
     InnerSpace, Matrix3, One, Quaternion, Rad, Rotation3, SquareMatrix, Vector2, Vector3, Zero,
 };
@@ -330,6 +333,7 @@ impl Component for Transform2D {
         vec![ComponentType::of::<Transform3D>()]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Transform", |ui| {
             crate::core::components::ui::component_properties::draw_transform_2d(ui, self);
@@ -351,6 +355,7 @@ impl Component for Transform3D {
         vec![ComponentType::of::<Transform2D>()]
     }
 
+    #[cfg(feature = "editor")]
     fn editor_fields(&mut self) -> Vec<ComponentField<'_>> {
         vec![ComponentField::custom("Transform", |ui| {
             crate::core::components::ui::component_properties::draw_transform_3d(ui, self);

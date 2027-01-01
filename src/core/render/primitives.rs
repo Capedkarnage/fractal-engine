@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 use cgmath::{Vector3, prelude::*};
 
 use crate::core::components::mesh3d::{PrimitiveKind, PrimitiveShape};

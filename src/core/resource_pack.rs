@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -70,6 +71,37 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<(String, PathBuf
 pub fn write_pack(resources: &Path, destination: &Path) -> Result<()> {
     let mut files = Vec::new();
     collect_files(resources, resources, &mut files)?;
+    write_pack_files(files, destination)
+}
+
+/// Writes project resources and settings into one resource bundle.
+pub fn write_pack_with_project_settings(
+    resources: &Path,
+    settings: &Path,
+    destination: &Path,
+) -> Result<()> {
+    let mut files = Vec::new();
+    collect_files(resources, resources, &mut files)?;
+    let settings_metadata = fs::symlink_metadata(settings)
+        .with_context(|| format!("Cannot inspect project settings '{}'", settings.display()))?;
+    if !settings_metadata.file_type().is_file() {
+        bail!(
+            "Project settings must be a regular file: '{}'",
+            settings.display()
+        );
+    }
+    let settings_name = crate::ProjectSettings::FILE_NAME.to_owned();
+    if files.iter().any(|(name, _)| name == &settings_name) {
+        bail!(
+            "Project resource '{}' conflicts with the bundled project settings",
+            settings_name
+        );
+    }
+    files.push((settings_name, settings.to_path_buf()));
+    write_pack_files(files, destination)
+}
+
+fn write_pack_files(mut files: Vec<(String, PathBuf)>, destination: &Path) -> Result<()> {
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let count = u32::try_from(files.len()).context("Too many resource files")?;
     let mut output = fs::OpenOptions::new()
@@ -176,12 +208,15 @@ pub fn mount(path: impl AsRef<Path>) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("A resource bundle is already mounted"))
 }
 
-/// Reads a project file, including bundled `res/` files in exported games.
+/// Reads project files, including bundled `res/` files and settings in exported games.
 pub fn read_project_file(path: &Path) -> Result<Vec<u8>> {
-    if let Some(pack) = MOUNTED.get()
-        && let Ok(relative) = path.strip_prefix("res")
-    {
-        return pack.read(relative);
+    if let Some(pack) = MOUNTED.get() {
+        if path == Path::new(crate::ProjectSettings::FILE_NAME) {
+            return pack.read(path);
+        }
+        if let Ok(relative) = path.strip_prefix("res") {
+            return pack.read(relative);
+        }
     }
     Ok(fs::read(path)?)
 }
@@ -234,6 +269,52 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(root.join("res/secret.txt")).unwrap();
         fs::remove_dir(root.join("res")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn project_settings_are_embedded_in_the_resource_pack() {
+        let root = std::env::temp_dir().join(format!(
+            "fractal-pack-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let resources = root.join("res");
+        fs::create_dir_all(&resources).unwrap();
+        let settings_path = root.join(crate::ProjectSettings::FILE_NAME);
+        let settings = b"(name: \"Packed Game\", fixed_update_hz: 60)";
+        fs::write(&settings_path, settings).unwrap();
+        fs::write(resources.join("main.fscn"), b"scene data").unwrap();
+        let bundle = root.join(FILE_NAME);
+
+        write_pack_with_project_settings(&resources, &settings_path, &bundle).unwrap();
+
+        let pack = ResourcePack::open(&bundle).unwrap();
+        assert_eq!(
+            pack.read(Path::new(crate::ProjectSettings::FILE_NAME))
+                .unwrap(),
+            settings
+        );
+        assert_eq!(pack.read(Path::new("main.fscn")).unwrap(), b"scene data");
+        let bytes = fs::read(&bundle).unwrap();
+        assert!(
+            !bytes
+                .windows(crate::ProjectSettings::FILE_NAME.len())
+                .any(|window| window == crate::ProjectSettings::FILE_NAME.as_bytes())
+        );
+        assert!(
+            !bytes
+                .windows(settings.len())
+                .any(|window| window == settings)
+        );
+
+        fs::remove_file(bundle).unwrap();
+        fs::remove_file(resources.join("main.fscn")).unwrap();
+        fs::remove_dir(resources).unwrap();
+        fs::remove_file(settings_path).unwrap();
         fs::remove_dir(root).unwrap();
     }
 

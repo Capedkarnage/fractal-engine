@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use cgmath::{InnerSpace, Vector2, Vector3};
 use egui::{ComboBox, DragValue, Ui};
 

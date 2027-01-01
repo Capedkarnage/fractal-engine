@@ -23,6 +23,6 @@ When creating a new `.rs` file, please include the matching SPDX license header 
 ## Pull Request Checklist
 
 1. Keep editor-only features separated from the engine runtime so exported games do not pull in GPLv3 editor code.
-2. Run `cargo test` and verify that existing tests pass before submitting.
+2. Run `cargo test --all-features` and verify that existing tests pass before submitting.
 3. Run `cargo fmt` to format the code to the engines standard.
 4. Keep pull requests focused on a single feature or fix.

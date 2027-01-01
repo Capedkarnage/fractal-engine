@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: MPL-2.0
 use anyhow::{Context, Result};
-use engine::{
+use fractal_engine_runtime::{
     Game, ProjectSettings, StartupScene,
     core::{components::script_runtime, scene::Scene},
 };
@@ -17,9 +18,10 @@ fn main() -> Result<()> {
         .context("The game executable has no directory")?;
     std::env::set_current_dir(directory).context("Cannot set the game directory")?;
 
-    let bundle = directory.join(engine::core::resource_pack::FILE_NAME);
+    let bundle = directory.join(fractal_engine_runtime::core::resource_pack::FILE_NAME);
     if bundle.exists() {
-        engine::core::resource_pack::mount(&bundle).context("Cannot load exported resources")?;
+        fractal_engine_runtime::core::resource_pack::mount(&bundle)
+            .context("Cannot load exported resources")?;
     }
 
     let library = directory.join(format!(
@@ -31,11 +33,13 @@ fn main() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("Cannot load game scripts: {error}"))?;
 
     if std::env::args_os().skip(1).any(|arg| arg == "--self-check") {
-        let settings = ProjectSettings::load_optional(directory.join(ProjectSettings::FILE_NAME))?
+        let settings = ProjectSettings::load_optional(ProjectSettings::FILE_NAME)?
             .context("The exported game has no project.fproj")?;
         if let StartupScene::File(path) = settings.startup_scene {
-            let text = engine::core::resource_pack::read_project_text(std::path::Path::new(&path))
-                .with_context(|| format!("Cannot read main scene '{path}'"))?;
+            let text = fractal_engine_runtime::core::resource_pack::read_project_text(
+                std::path::Path::new(&path),
+            )
+            .with_context(|| format!("Cannot read main scene '{path}'"))?;
             let _: Scene =
                 ron::from_str(&text).with_context(|| format!("Cannot load main scene '{path}'"))?;
         }
@@ -46,5 +50,5 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    engine::run(ExportedGame)
+    fractal_engine_runtime::run(ExportedGame)
 }

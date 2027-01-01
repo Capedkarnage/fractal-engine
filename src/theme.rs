@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 use egui::Color32;
 
 pub const LIGHTACCENT: Color32 = Color32::from_rgb(235, 129, 222);
