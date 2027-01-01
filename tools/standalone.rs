@@ -275,7 +275,7 @@ fn launch_inner(
     if !root.join(".ready").is_file() || !root.join(".built").is_file() {
         *progress = Some(standalone_progress::Progress::start());
         progress
-            .as_ref()
+            .as_mut()
             .unwrap()
             .update("Waiting to prepare the editor...");
     }
@@ -287,7 +287,7 @@ fn launch_inner(
         .open(cache.join(format!("{id:032x}.lock")))?;
     lock.lock()?;
     if !root.join(".ready").is_file() {
-        if let Some(progress) = progress.as_ref() {
+        if let Some(progress) = progress.as_mut() {
             progress.update("Extracting editor and build tools...");
         }
         let stage = cache.join(format!(".{id:032x}-{}", std::process::id()));
@@ -338,7 +338,7 @@ fn launch_inner(
     let path = env::join_paths(paths)?;
     let editor = engine.join("target/release").join(exe("fractal-editor"));
     if !root.join(".built").is_file() {
-        if let Some(progress) = progress.as_ref() {
+        if let Some(progress) = progress.as_mut() {
             progress.update("Building the editor. This may take several minutes...");
         }
         let mut build = Command::new(toolchain.join(exe("cargo")));

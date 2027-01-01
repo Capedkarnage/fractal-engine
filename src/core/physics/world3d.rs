@@ -33,14 +33,21 @@ struct BodyEntry3D {
     collider_handle: Option<ColliderHandle>,
     object: Object,
     signature: BodySignature3D,
+}
+
+struct RenderTransform3D {
+    object: Object,
     previous_position: ChunkPosition3D,
     current_position: ChunkPosition3D,
+    previous_rotation: cgmath::Quaternion<f32>,
+    current_rotation: cgmath::Quaternion<f32>,
     parent_identity: Option<usize>,
 }
 
 pub struct PhysicsWorld3D {
     rapier: PhysicsWorld,
     bodies: HashMap<usize, BodyEntry3D>,
+    render_transforms: HashMap<usize, RenderTransform3D>,
     gravity: [f32; 3],
     event_handler: ChannelEventCollector,
     collision_events: Receiver<CollisionEvent>,
@@ -58,6 +65,7 @@ impl PhysicsWorld3D {
         Self {
             rapier: PhysicsWorld::default(),
             bodies: HashMap::new(),
+            render_transforms: HashMap::new(),
             gravity: [0.0, -9.81, 0.0],
             event_handler: ChannelEventCollector::new(
                 collision_sender,
@@ -93,6 +101,7 @@ impl PhysicsWorld3D {
     pub fn step(&mut self, scene: &Scene, delta: Duration) {
         let objects = scene_objects(scene);
         let mut active_ids = HashSet::new();
+        let mut active_transform_ids = HashSet::new();
 
         for object in &objects {
             let Some(transform) = object.get_component::<Transform3D>() else {
@@ -121,19 +130,56 @@ impl PhysicsWorld3D {
                 .flatten()
                 .map(|collider| *collider);
 
+            let identity = object.identity();
+            let local_position = ChunkPosition3D::from_3d(&transform);
+            let local_rotation = transform.rotation();
+            let parent_identity = object.parent().map(|parent| parent.identity());
+            active_transform_ids.insert(identity);
+            match self.render_transforms.get_mut(&identity) {
+                Some(entry)
+                    if entry.parent_identity != parent_identity
+                        || (dynamic_body.is_some()
+                            && (entry.current_position != local_position
+                                || entry.current_rotation != local_rotation)) =>
+                {
+                    entry.previous_position = local_position;
+                    entry.current_position = local_position;
+                    entry.previous_rotation = local_rotation;
+                    entry.current_rotation = local_rotation;
+                    entry.parent_identity = parent_identity;
+                }
+                Some(entry) => {
+                    entry.previous_position = entry.current_position;
+                    entry.current_position = local_position;
+                    entry.previous_rotation = entry.current_rotation;
+                    entry.current_rotation = local_rotation;
+                    entry.parent_identity = parent_identity;
+                }
+                None => {
+                    self.render_transforms.insert(
+                        identity,
+                        RenderTransform3D {
+                            object: object.clone_handle(),
+                            previous_position: local_position,
+                            current_position: local_position,
+                            previous_rotation: local_rotation,
+                            current_rotation: local_rotation,
+                            parent_identity,
+                        },
+                    );
+                }
+            }
+
             if dynamic_body.is_none() && !static_body && collider.is_none() {
                 continue;
             }
 
-            let identity = object.identity();
             active_ids.insert(identity);
             let signature = BodySignature3D {
                 dynamic: dynamic_body.is_some(),
                 mass: dynamic_body.map_or(1.0, |body| body.mass()),
                 collider,
             };
-            let local_position = ChunkPosition3D::from_3d(&transform);
-            let parent_identity = object.parent().map(|parent| parent.identity());
             drop(transform);
             let (world_position, body_rotation) = world_pose_3d(object);
             let physics_origin = *self.physics_origin.get_or_insert(world_position);
@@ -163,20 +209,10 @@ impl PhysicsWorld3D {
                         collider_handle,
                         object: object.clone_handle(),
                         signature,
-                        previous_position: local_position,
-                        current_position: local_position,
-                        parent_identity,
                     },
                 );
             }
 
-            let entry = self.bodies.get_mut(&identity).unwrap();
-            if entry.current_position != local_position || entry.parent_identity != parent_identity
-            {
-                entry.current_position = local_position;
-                entry.parent_identity = parent_identity;
-            }
-            entry.previous_position = entry.current_position;
             let handle = self.bodies[&identity].handle;
             if let Some(body_settings) = dynamic_body {
                 if let Some(body) = self.rapier.bodies.get_mut(handle) {
@@ -230,6 +266,8 @@ impl PhysicsWorld3D {
         for identity in stale_ids {
             self.remove_body(identity);
         }
+        self.render_transforms
+            .retain(|identity, _| active_transform_ids.contains(identity));
         if self.bodies.is_empty() {
             self.physics_origin = None;
         }
@@ -265,8 +303,12 @@ impl PhysicsWorld3D {
                 cgmath::Quaternion::new(rotation[3], rotation[0], rotation[1], rotation[2]),
             );
             if let Some(transform) = object.get_component::<Transform3D>() {
-                self.bodies.get_mut(&identity).unwrap().current_position =
-                    ChunkPosition3D::from_3d(&transform);
+                let entry = self
+                    .render_transforms
+                    .get_mut(&identity)
+                    .expect("active transforms have render interpolation state");
+                entry.current_position = ChunkPosition3D::from_3d(&transform);
+                entry.current_rotation = transform.rotation();
             }
             if let Some(mut settings) = object.get_component_mut::<RigidBody3D>() {
                 let linear_velocity = body.linvel();
@@ -296,27 +338,38 @@ impl PhysicsWorld3D {
         self.dispatch_collision_events(&collision_objects);
     }
 
+    pub(crate) fn prepare_render_interpolation(&mut self, enabled: bool, alpha: f32) {
+        if enabled {
+            self.apply_render_interpolation(alpha);
+        } else {
+            self.reset_render_interpolation();
+        }
+    }
+
     pub(crate) fn apply_render_interpolation(&mut self, alpha: f32) {
         let alpha = f64::from(alpha.clamp(0.0, 1.0));
-        for entry in self
-            .bodies
-            .values_mut()
-            .filter(|entry| entry.signature.dynamic)
-        {
+        for entry in self.render_transforms.values_mut() {
             let parent_identity = entry.object.parent().map(|parent| parent.identity());
             let active = entry
                 .object
-                .component_status::<RigidBody3D>()
+                .component_status::<Transform3D>()
                 .is_some_and(|status| status.is_active());
             if let Some(mut transform) = entry.object.get_component_mut::<Transform3D>() {
                 let position = ChunkPosition3D::from_3d(&transform);
-                if !active
-                    || entry.current_position != position
-                    || entry.parent_identity != parent_identity
-                {
+                if !active || entry.parent_identity != parent_identity {
                     entry.previous_position = position;
                     entry.current_position = position;
+                    entry.previous_rotation = transform.rotation();
+                    entry.current_rotation = transform.rotation();
                     entry.parent_identity = parent_identity;
+                    transform.set_render_position(None);
+                    transform.set_render_rotation(None);
+                    continue;
+                }
+
+                if entry.current_position != position {
+                    entry.previous_position = position;
+                    entry.current_position = position;
                     transform.set_render_position(None);
                 } else {
                     let delta = entry
@@ -326,30 +379,42 @@ impl PhysicsWorld3D {
                         entry.previous_position.translated_by(delta * alpha),
                     ));
                 }
+
+                if entry.current_rotation != transform.rotation() {
+                    entry.previous_rotation = transform.rotation();
+                    entry.current_rotation = transform.rotation();
+                    transform.set_render_rotation(None);
+                } else {
+                    transform.set_render_rotation(Some(
+                        entry
+                            .previous_rotation
+                            .slerp(entry.current_rotation, alpha as f32),
+                    ));
+                }
             }
         }
     }
 
     pub(crate) fn clear_render_interpolation(&self) {
-        for entry in self.bodies.values().filter(|entry| entry.signature.dynamic) {
+        for entry in self.render_transforms.values() {
             if let Some(mut transform) = entry.object.get_component_mut::<Transform3D>() {
                 transform.set_render_position(None);
+                transform.set_render_rotation(None);
             }
         }
     }
 
     pub(crate) fn reset_render_interpolation(&mut self) {
-        for entry in self
-            .bodies
-            .values_mut()
-            .filter(|entry| entry.signature.dynamic)
-        {
+        for entry in self.render_transforms.values_mut() {
             entry.parent_identity = entry.object.parent().map(|parent| parent.identity());
             if let Some(mut transform) = entry.object.get_component_mut::<Transform3D>() {
                 let position = ChunkPosition3D::from_3d(&transform);
                 entry.previous_position = position;
                 entry.current_position = position;
+                entry.previous_rotation = transform.rotation();
+                entry.current_rotation = transform.rotation();
                 transform.set_render_position(None);
+                transform.set_render_rotation(None);
             }
         }
     }
@@ -606,6 +671,8 @@ fn set_local_pose_3d(
 mod tests {
     use std::{cell::Cell, rc::Rc};
 
+    use cgmath::Rotation3;
+
     use super::*;
 
     #[test]
@@ -620,6 +687,7 @@ mod tests {
         object.add_component(transform);
         let mut body = RigidBody3D::new();
         body.set_linear_velocity([2.0, 0.0, 0.0]);
+        body.set_angular_velocity([0.0, 0.0, 2.0]);
         object.add_component(body);
         let mut physics = PhysicsWorld3D::new();
         physics.set_gravity([0.0, 0.0, 0.0]);
@@ -631,9 +699,16 @@ mod tests {
         let transform = object.get_component::<Transform3D>().unwrap();
         let rendered = transform.render_position();
         assert!((rendered.relative_to(start).x - 0.1).abs() < 0.002);
+        let expected_rotation = cgmath::Quaternion::from_angle_z(cgmath::Rad(0.1));
+        let rendered_rotation = transform.render_rotation();
+        assert!((rendered_rotation.s - expected_rotation.s).abs() < 0.001);
+        assert!((rendered_rotation.v.z - expected_rotation.v.z).abs() < 0.001);
+        assert_ne!(rendered_rotation, transform.rotation());
         assert_eq!(ChunkPosition3D::from_3d(&transform), actual);
         let serialized = ron::ser::to_string(&*transform).unwrap();
         assert!(!serialized.contains("render_position"));
+        assert!(!serialized.contains("render_rotation"));
+        let actual_rotation = transform.rotation();
         drop(transform);
         physics.clear_render_interpolation();
         assert_eq!(
@@ -642,6 +717,13 @@ mod tests {
                 .unwrap()
                 .render_position(),
             actual
+        );
+        assert_eq!(
+            object
+                .get_component::<Transform3D>()
+                .unwrap()
+                .render_rotation(),
+            actual_rotation
         );
         physics.step(&scene, Duration::from_millis(100));
         physics.apply_render_interpolation(0.0);
@@ -662,6 +744,60 @@ mod tests {
     }
 
     #[test]
+    fn render_interpolation_smooths_non_rigidbody_transforms() {
+        let mut scene = Scene::new();
+        let camera = scene.create_object("Camera");
+        let transform = Transform3D::new();
+        let start = ChunkPosition3D::from_3d(&transform);
+        camera.add_component(transform);
+        let mut physics = PhysicsWorld3D::new();
+
+        physics.step(&scene, Duration::from_millis(100));
+        let mut transform = camera.get_component_mut::<Transform3D>().unwrap();
+        transform.override_position(cgmath::Vector3::new(2.0, 0.0, 0.0));
+        transform.override_rotation(cgmath::Vector3::new(0.0, 0.0, 0.2));
+        drop(transform);
+        physics.step(&scene, Duration::from_millis(100));
+        physics.apply_render_interpolation(0.5);
+
+        let transform = camera.get_component::<Transform3D>().unwrap();
+        assert!((transform.render_position().relative_to(start).x - 1.0).abs() < 0.001);
+        let expected_rotation = cgmath::Quaternion::from_angle_z(cgmath::Rad(0.1));
+        let rendered_rotation = transform.render_rotation();
+        assert!((rendered_rotation.s - expected_rotation.s).abs() < 0.001);
+        assert!((rendered_rotation.v.z - expected_rotation.v.z).abs() < 0.001);
+        assert!((transform.position().x - 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn disabled_render_interpolation_uses_current_pose_and_resets_history() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Player");
+        object.add_component(Transform3D::new());
+        let mut body = RigidBody3D::new();
+        body.set_linear_velocity([2.0, 0.0, 0.0]);
+        object.add_component(body);
+        let mut physics = PhysicsWorld3D::new();
+        physics.set_gravity([0.0, 0.0, 0.0]);
+        physics.step(&scene, Duration::from_millis(100));
+
+        physics.prepare_render_interpolation(false, 0.0);
+        let transform = object.get_component::<Transform3D>().unwrap();
+        let current = ChunkPosition3D::from_3d(&transform);
+        assert_eq!(transform.render_position(), current);
+        drop(transform);
+
+        physics.prepare_render_interpolation(true, 0.0);
+        assert_eq!(
+            object
+                .get_component::<Transform3D>()
+                .unwrap()
+                .render_position(),
+            current
+        );
+    }
+
+    #[test]
     fn render_interpolation_does_not_sweep_across_teleports() {
         let mut scene = Scene::new();
         let object = scene.create_object("Player");
@@ -676,12 +812,43 @@ mod tests {
             .get_component_mut::<Transform3D>()
             .unwrap()
             .override_position(cgmath::Vector3::new(100.0, 0.0, 0.0));
+        object
+            .get_component_mut::<Transform3D>()
+            .unwrap()
+            .override_rotation(cgmath::Vector3::new(0.0, 0.0, 1.0));
         physics.apply_render_interpolation(0.5);
         let transform = object.get_component::<Transform3D>().unwrap();
         assert_eq!(
             transform.render_position(),
             ChunkPosition3D::from_3d(&transform)
         );
+        assert_eq!(transform.render_rotation(), transform.rotation());
+    }
+
+    #[test]
+    fn position_teleport_does_not_cancel_rotation_interpolation() {
+        let mut scene = Scene::new();
+        let object = scene.create_object("Player");
+        object.add_component(Transform3D::new());
+        let mut body = RigidBody3D::new();
+        body.set_angular_velocity([0.0, 0.0, 2.0]);
+        object.add_component(body);
+        let mut physics = PhysicsWorld3D::new();
+        physics.set_gravity([0.0, 0.0, 0.0]);
+        physics.step(&scene, Duration::from_millis(100));
+        object
+            .get_component_mut::<Transform3D>()
+            .unwrap()
+            .override_position(cgmath::Vector3::new(100.0, 0.0, 0.0));
+
+        physics.apply_render_interpolation(0.5);
+        let transform = object.get_component::<Transform3D>().unwrap();
+        assert_eq!(
+            transform.render_position(),
+            ChunkPosition3D::from_3d(&transform)
+        );
+        let expected = cgmath::Quaternion::from_angle_z(cgmath::Rad(0.1));
+        assert!((transform.render_rotation().v.z - expected.v.z).abs() < 0.001);
     }
 
     #[test]

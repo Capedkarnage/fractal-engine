@@ -18,7 +18,7 @@ cargo run --release --features editor
 
 ### Standalone editor releases
 
-The standalone packager creates one executable containing the editor sources, Rust toolchain, Zig compiler and vendored Cargo dependencies. On first launch it extracts them to the user's cache and builds the editor offline; this takes several minutes and several gigabytes. On Linux, first-run progress appears in the terminal, or in a GTK 3 window when launched without a terminal (if GTK 3 is installed). If that build fails, the window shows the location of the build log. Subsequent launches reuse that build. Game exports use the bundled compiler and dependencies.
+The standalone packager creates one executable containing the editor sources, Rust toolchain, Zig compiler and vendored Cargo dependencies. On first launch it extracts them to the user's cache and builds the editor offline; this takes several minutes and several gigabytes. On Linux, first-run progress appears in the terminal, or in a GTK 3 window when launched without a terminal (if GTK 3 is installed), otherwise in a `zenity` or `yad` window if either is on `PATH` (e.g. on NixOS). If that build fails, the window shows the location of the build log. Subsequent launches reuse that build. Game exports use the bundled compiler and dependencies.
 
 Opening a script from the asset browser uses an installed VS Code or VSCodium. Install its recommended Rust Analyzer extension for completion and auto-imports.
 
@@ -30,7 +30,7 @@ rustc --edition 2024 -O tools/standalone.rs -o fractal-packager
 ./fractal-packager --package <engine-source> <rust-toolchain> <zig-directory> <vendor-directory> <windows-runtime-directory> <output-executable>
 ```
 
-The Rust toolchain and Zig must run on the release host. The Windows runtime directory must contain `libgcc_s_seh-1.dll` and `libwinpthread-1.dll` from the matching Windows GNU Rust toolchain. Build and run the Windows packager as an `.exe` to produce the Windows release. The output must not already exist. Use `--standalone-self-check` on a packaged executable to build and load the bundled test scripts without opening the editor. Native Windows first-run builds have not yet been verified.
+The Rust toolchain and Zig must run on the release host. The Windows runtime directory must contain `libgcc_s_seh-1.dll` and `libwinpthread-1.dll` from the matching Windows GNU Rust toolchain. Build and run the Windows packager as an `.exe` to produce the Windows release. The output must not already exist. Name release executables `fractal-editor-linux-x86_64` and `fractal-editor-windows-x86_64.exe`. Use `--standalone-self-check` on a packaged executable to build and load the bundled test scripts without opening the editor. Native Windows first-run builds have not yet been verified.
 
 ### Your Games Are 100% Yours
 

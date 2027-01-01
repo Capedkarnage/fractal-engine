@@ -20,8 +20,9 @@ For scene Egui widgets, enable **Custom size** in the inspector and enter width
 and height in points; zero leaves that dimension automatic.
 
 Open **File > Game Settings** to edit the startup scene, window size and mode,
-anti-aliasing, chunk sizes and render distance, fixed update rate, and 2D and
-3D gravity. **Apply and Save** writes `project.fproj` in the project folder.
+anti-aliasing, chunk sizes and render distance, fixed update rate, optional 3D
+physics interpolation, and 2D and 3D gravity. **Apply and Save** writes
+`project.fproj` in the project folder.
 The desktop engine reads this file at startup; without it, the game's `Game`
 defaults apply. Invalid settings or file errors are reported rather than
 silently replaced.
@@ -31,6 +32,11 @@ window settings apply on the next launch. **Game default** uses
 `Game::DEFAULT_SCENE_PATH`; **Scene file** accepts a filesystem path relative to
 the working directory or an absolute path. TAA supports one active viewport.
 The browser currently uses the game's defaults instead of a local project file.
+
+**3D physics interpolation** is enabled by default, including for existing
+projects. It smooths 3D transforms between fixed updates for rendering and
+introduces up to one fixed-update interval of visual delay. Disable it to render
+the current simulation poses directly; it does not change physics simulation.
 
 In the asset browser, right-click an `.fscn` file and choose **Set as Main
 Scene** to save it as the startup scene. Apply or revert any unsaved Game

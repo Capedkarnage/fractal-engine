@@ -2945,7 +2945,7 @@ fn world_transform_3d(parent: ChunkAwareTransform, object: &Object) -> ChunkAwar
     };
 
     let scale = transform.scale();
-    let local_linear = Matrix3::from(transform.rotation())
+    let local_linear = Matrix3::from(transform.render_rotation())
         * Matrix3::from_diagonal(Vector3::new(scale.x, scale.y, scale.z));
     ChunkAwareTransform {
         position: parent
@@ -4531,6 +4531,7 @@ mod tests {
         player.add_component(Transform3D::new());
         let mut body = crate::core::physics::RigidBody3D::new();
         body.set_linear_velocity([2.0, 0.0, 0.0]);
+        body.set_angular_velocity([0.0, 0.0, 2.0]);
         player.add_component(body);
         let camera = player.create_object("Camera");
         camera.add_component(Transform3D::new());
@@ -4540,6 +4541,11 @@ mod tests {
         physics.set_gravity([0.0, 0.0, 0.0]);
         physics.step(&scene, std::time::Duration::from_millis(100));
         physics.apply_render_interpolation(0.5);
+        let player_transform = world_transform_3d(ChunkAwareTransform::identity(), &player);
+        let camera_transform = world_transform_3d(player_transform, &camera);
+        let camera_right = camera_transform.linear * Vector3::unit_x();
+        assert!((camera_right.x - 0.1_f32.cos()).abs() < 0.001);
+        assert!((camera_right.y - 0.1_f32.sin()).abs() < 0.001);
         let viewports = find_viewports(&scene, 800, 600).unwrap();
         let position = viewports[0]
             .camera
@@ -4547,6 +4553,55 @@ mod tests {
             .relative_to(ChunkPosition3D::origin(0.0));
         assert!((position.x - 0.1).abs() < 0.001);
         assert!((player.get_component::<Transform3D>().unwrap().position().x - 0.2).abs() < 0.001);
+        physics.clear_render_interpolation();
+    }
+
+    #[test]
+    fn camera_remains_smooth_when_moving_player_rotates_between_physics_ticks() {
+        let mut scene = Scene::new();
+        let mut viewport = scene.create_object("Viewport");
+        viewport.add_component(Viewport::for_target(&viewport));
+        viewport.add_component(EguiWidget::viewport());
+        let mut player = viewport.create_object("Player");
+        player.add_component(Transform3D::new());
+        let mut body = crate::core::physics::RigidBody3D::new();
+        body.set_linear_velocity([2.0, 0.0, 0.0]);
+        player.add_component(body);
+        let camera = player.create_object("Camera");
+        camera.add_component(Transform3D::new());
+        camera.add_component(Camera::new_3d(1.0));
+
+        let mut physics = crate::core::physics::PhysicsWorld3D::new();
+        physics.set_gravity([0.0, 0.0, 0.0]);
+        physics.step(&scene, std::time::Duration::from_millis(100));
+
+        for (alpha, angle) in [(0.25, 0.1), (0.5, 0.2), (0.75, 0.3)] {
+            player
+                .get_component_mut::<Transform3D>()
+                .unwrap()
+                .override_rotation(Vector3::new(0.0, angle, 0.0));
+            physics.apply_render_interpolation(alpha);
+            let viewports = find_viewports(&scene, 800, 600).unwrap();
+            let position = viewports[0]
+                .camera
+                .position
+                .relative_to(ChunkPosition3D::origin(0.0));
+            assert!((position.x - 0.2 * alpha).abs() < 0.001);
+            let transform = player.get_component::<Transform3D>().unwrap();
+            assert_eq!(transform.render_rotation(), transform.rotation());
+            assert!((transform.position().x - 0.2).abs() < 0.001);
+            drop(transform);
+            physics.clear_render_interpolation();
+        }
+
+        physics.step(&scene, std::time::Duration::from_millis(100));
+        physics.apply_render_interpolation(0.5);
+        let viewports = find_viewports(&scene, 800, 600).unwrap();
+        let position = viewports[0]
+            .camera
+            .position
+            .relative_to(ChunkPosition3D::origin(0.0));
+        assert!((position.x - 0.3).abs() < 0.001);
         physics.clear_render_interpolation();
     }
 

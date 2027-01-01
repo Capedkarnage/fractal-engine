@@ -73,7 +73,7 @@ fn draw_toolbar(
     let (prev_left, prev_mid, prev_right) = ui.ctx().data(|d| {
         (
             d.get_temp::<f32>(left_id).unwrap_or(250.0),
-            d.get_temp::<f32>(mid_id).unwrap_or(220.0),
+            d.get_temp::<f32>(mid_id).unwrap_or(450.0),
             d.get_temp::<f32>(right_id).unwrap_or(340.0),
         )
     });
@@ -1613,6 +1613,69 @@ pub(super) fn widget_editor_fields(widget: &mut EguiWidget) -> Vec<ComponentFiel
 mod tests {
     use super::*;
     use crate::core::scene::Scene;
+
+    #[test]
+    fn toolbar_shows_all_playback_buttons_on_one_row() {
+        let mut scene = Scene::new();
+        let mut left = scene.create_object("Left");
+        left.add_component(EguiWidget::horizontal());
+        for label in ["File", "Edit", "Window", "Export"] {
+            left.create_object(label)
+                .add_component(EguiWidget::button(label));
+        }
+        let mut middle = scene.create_object("Playback");
+        middle.add_component(EguiWidget::horizontal());
+        for label in ["Build", "Play", "Play Main Scene", "Pause", "Stop"] {
+            middle
+                .create_object(label)
+                .add_component(EguiWidget::button(label));
+        }
+        let mut right = scene.create_object("Render");
+        right.add_component(EguiWidget::horizontal());
+        for label in ["Wireframe", "Colliders", "Overlay", "Gizmos"] {
+            right
+                .create_object(label)
+                .add_component(EguiWidget::button(label));
+        }
+        let children = vec![left, middle, right];
+        let context = egui::Context::default();
+        for _ in 0..3 {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect =
+                        egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(1180.0, 32.0));
+                    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    draw_toolbar(&mut bar, &children, &scene, &mut None, None, &mut None);
+                },
+            );
+            let rects: HashMap<_, _> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        Some((text.galley.text().to_owned(), (rect, clipped.clip_rect)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+            for label in ["Build", "Play", "Play Main Scene", "Pause", "Stop"] {
+                let (rect, clip) = rects.get(label).expect("playback button drawn");
+                assert!(clip.contains_rect(*rect), "{label} is clipped");
+                assert!(rect.bottom() <= 32.0, "{label} wrapped off the toolbar");
+            }
+            assert!(rects["Export"].0.right() < rects["Build"].0.left());
+            assert!(rects["Stop"].0.right() < rects["Wireframe"].0.left());
+        }
+    }
 
     #[test]
     fn file_explorer_directory_cannot_escape_the_asset_root() {

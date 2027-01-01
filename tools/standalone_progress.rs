@@ -27,10 +27,10 @@ impl Progress {
         }
     }
 
-    pub fn update(&self, message: &str) {
+    pub fn update(&mut self, message: &str) {
         eprintln!("Fractal Editor: {message}");
         #[cfg(target_os = "linux")]
-        if let Some(window) = &self.window {
+        if let Some(window) = &mut self.window {
             window.send(linux::Message::Update(message.to_owned()));
         }
     }
@@ -69,7 +69,9 @@ impl Drop for Progress {
 mod linux {
     use std::{
         ffi::{CString, c_char, c_int, c_uint, c_void},
-        io, ptr,
+        io::{self, Write},
+        process::{Child, Command, Stdio},
+        ptr,
         sync::mpsc::{self, Receiver, Sender},
         thread::{self, JoinHandle},
         time::Duration,
@@ -87,13 +89,51 @@ mod linux {
         Error(String),
     }
 
-    pub struct Window {
-        sender: Sender<Message>,
-        thread: JoinHandle<()>,
+    pub enum Window {
+        Gtk {
+            sender: Sender<Message>,
+            thread: JoinHandle<()>,
+        },
+        Helper {
+            program: &'static str,
+            child: Child,
+        },
     }
 
     impl Window {
         pub fn open() -> io::Result<Self> {
+            match Self::open_gtk() {
+                Ok(window) => Ok(window),
+                Err(gtk_error) => Self::open_helper()
+                    .map_err(|error| io::Error::other(format!("{gtk_error}; {error}"))),
+            }
+        }
+
+        // Covers systems such as NixOS where GTK is not on the default library path.
+        fn open_helper() -> io::Result<Self> {
+            for program in ["zenity", "yad"] {
+                let child = Command::new(program)
+                    .args([
+                        "--progress",
+                        "--pulsate",
+                        "--no-cancel",
+                        "--auto-close",
+                        "--title=Fractal Editor - First launch",
+                        "--width=440",
+                        "--text=Preparing first launch. This may take several minutes.",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                if let Ok(child) = child {
+                    return Ok(Self::Helper { program, child });
+                }
+            }
+            Err(io::Error::other("neither zenity nor yad is installed"))
+        }
+
+        fn open_gtk() -> io::Result<Self> {
             let (sender, receiver) = mpsc::channel();
             let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
             let thread = thread::spawn(move || {
@@ -104,7 +144,7 @@ mod linux {
                 }
             });
             match ready_receiver.recv() {
-                Ok(Ok(())) => Ok(Self { sender, thread }),
+                Ok(Ok(())) => Ok(Self::Gtk { sender, thread }),
                 Ok(Err(error)) => {
                     let _ = thread.join();
                     Err(error)
@@ -116,16 +156,39 @@ mod linux {
             }
         }
 
-        pub fn send(&self, message: Message) {
-            if let Err(error) = self.sender.send(message) {
-                eprintln!("Could not update first-run progress window: {error}");
+        pub fn send(&mut self, message: Message) {
+            match self {
+                Self::Gtk { sender, .. } => {
+                    if let Err(error) = sender.send(message) {
+                        eprintln!("Could not update first-run progress window: {error}");
+                    }
+                }
+                Self::Helper { child, .. } => {
+                    if let (Message::Update(text), Some(stdin)) = (message, child.stdin.as_mut()) {
+                        let _ = writeln!(stdin, "#{}", text.replace('\n', " "));
+                    }
+                }
             }
         }
 
         pub fn close(self, message: Message) {
-            self.send(message);
-            if self.thread.join().is_err() {
-                eprintln!("First-run progress window stopped unexpectedly");
+            match self {
+                Self::Gtk { sender, thread } => {
+                    if sender.send(message).is_err() || thread.join().is_err() {
+                        eprintln!("First-run progress window stopped unexpectedly");
+                    }
+                }
+                Self::Helper { program, mut child } => {
+                    drop(child.stdin.take());
+                    if let Message::Error(error) = message {
+                        let _ = child.kill();
+                        let _ = Command::new(program)
+                            .args(["--error", "--title=Fractal Editor"])
+                            .arg(format!("--text={error}"))
+                            .status();
+                    }
+                    let _ = child.wait();
+                }
             }
         }
     }
@@ -258,7 +321,7 @@ mod linux {
         #[test]
         #[ignore = "requires a graphical desktop with GTK 3"]
         fn shows_updates_and_closes() {
-            let window = Window::open().unwrap();
+            let mut window = Window::open().unwrap();
             window.send(Message::Update("Building the editor...".to_owned()));
             thread::sleep(Duration::from_secs(3));
             window.close(Message::Finish);

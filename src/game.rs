@@ -196,8 +196,14 @@ pub struct ProjectSettings {
     pub chunk_size_3d: f32,
     pub chunk_render_distance: u32,
     pub fixed_update_hz: u32,
+    #[serde(default = "default_physics_interpolation_3d")]
+    pub physics_interpolation_3d: bool,
     pub gravity_2d: [f32; 2],
     pub gravity_3d: [f32; 3],
+}
+
+fn default_physics_interpolation_3d() -> bool {
+    true
 }
 
 impl ProjectSettings {
@@ -217,6 +223,7 @@ impl ProjectSettings {
             chunk_size_3d: Self::default_chunk_size(G::CHUNK_SIZE_3D),
             chunk_render_distance: G::CHUNK_RENDER_DISTANCE,
             fixed_update_hz: G::FIXED_UPDATE_HZ.max(1),
+            physics_interpolation_3d: default_physics_interpolation_3d(),
             gravity_2d: [0.0, -9.81],
             gravity_3d: [0.0, -9.81, 0.0],
         }
@@ -522,6 +529,7 @@ mod tests {
         settings.startup_scene = StartupScene::File("levels/first.fscn".to_owned());
         settings.gravity_2d = [1.0, -4.5];
         settings.gravity_3d = [1.0, -5.0, 2.0];
+        settings.physics_interpolation_3d = false;
         settings.save(&path).unwrap();
         assert_eq!(
             ProjectSettings::load_or_default::<ConfiguredGame>(&path).unwrap(),
@@ -537,6 +545,19 @@ mod tests {
         assert_eq!(
             ProjectSettings::load_or_default::<ConfiguredGame>(&path).unwrap(),
             ProjectSettings::for_game::<ConfiguredGame>()
+        );
+    }
+
+    #[test]
+    fn older_project_settings_keep_3d_interpolation_enabled() {
+        let settings = ProjectSettings::for_game::<ConfiguredGame>();
+        let serialized = ron::to_string(&settings).unwrap();
+        let legacy = serialized.replace("physics_interpolation_3d:true,", "");
+        assert_ne!(legacy, serialized);
+        assert!(
+            ron::from_str::<ProjectSettings>(&legacy)
+                .unwrap()
+                .physics_interpolation_3d
         );
     }
 }

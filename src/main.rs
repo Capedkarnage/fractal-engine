@@ -54,6 +54,7 @@ mod editor_gizmos;
 #[derive(Clone, Copy)]
 enum PlaybackAction {
     Play,
+    PlayMainScene,
     Pause,
     Stop,
 }
@@ -435,6 +436,7 @@ enum SceneOpenTarget {
 
 enum LeaveAction {
     Open(SceneOpenTarget),
+    OpenAndPlay(SceneOpenTarget),
     Project(ProjectAction),
 }
 
@@ -692,6 +694,7 @@ struct EngineEditor {
     build_receiver: Option<Receiver<Result<(String, bool), String>>>,
     build_progress: Option<Receiver<String>>,
     play_after_build: bool,
+    play_after_scene_open: bool,
     engine_library_fingerprint: Option<(u64, std::time::SystemTime)>,
     #[cfg(not(target_arch = "wasm32"))]
     export_open: Rc<Cell<bool>>,
@@ -1129,6 +1132,7 @@ impl EngineEditor {
 
         for (label, action) in [
             ("Play", PlaybackAction::Play),
+            ("Play Main Scene", PlaybackAction::PlayMainScene),
             ("Pause", PlaybackAction::Pause),
             ("Stop", PlaybackAction::Stop),
         ] {
@@ -1398,7 +1402,10 @@ impl EngineEditor {
         self.leave_ready = false;
         let is_forward_open = matches!(
             self.leave_action,
-            Some(LeaveAction::Open(SceneOpenTarget::File { back: false, .. }))
+            Some(
+                LeaveAction::Open(SceneOpenTarget::File { back: false, .. })
+                    | LeaveAction::OpenAndPlay(SceneOpenTarget::File { back: false, .. })
+            )
         );
         if is_forward_open {
             let path = self
@@ -1444,6 +1451,14 @@ impl EngineEditor {
             Some(LeaveAction::Open(target)) => {
                 self.request_scene_open(target);
                 if self.pending_scene_open.is_none() {
+                    self.pending_previous_scene = None;
+                }
+            }
+            Some(LeaveAction::OpenAndPlay(target)) => {
+                self.play_after_scene_open = true;
+                self.request_scene_open(target);
+                if self.pending_scene_open.is_none() {
+                    self.play_after_scene_open = false;
                     self.pending_previous_scene = None;
                 }
             }
@@ -1823,6 +1838,43 @@ impl EngineEditor {
                     self.start_build(true);
                 }
             },
+            PlaybackAction::PlayMainScene => match self.simulation_state.get() {
+                SimulationState::Running if self.is_main_scene(scene) => {}
+                SimulationState::Running => {
+                    self.set_status("Stop the simulation before playing the main scene.");
+                }
+                SimulationState::Paused if self.is_main_scene(scene) => {
+                    self.simulation_state.set(SimulationState::Running);
+                }
+                SimulationState::Paused => {
+                    self.set_status("Stop the simulation before playing the main scene.");
+                }
+                SimulationState::Stopped => {
+                    if self.pending_scene_open.is_some()
+                        || self.scene_change_in_flight.is_some()
+                        || self.undo_in_flight.is_some()
+                    {
+                        self.set_status("Wait for the scene to finish opening before playing.");
+                        return;
+                    }
+                    let Some(path) = self.main_scene_path() else {
+                        self.set_status("No main scene is configured in Game Settings.");
+                        return;
+                    };
+                    if self.is_main_scene(scene) {
+                        if !self.can_start_simulation(scene) {
+                            self.set_status("TAA supports only one active game viewport.");
+                            return;
+                        }
+                        self.start_build(true);
+                    } else {
+                        self.begin_leave(LeaveAction::OpenAndPlay(SceneOpenTarget::File {
+                            path,
+                            back: false,
+                        }));
+                    }
+                }
+            },
             PlaybackAction::Pause => {
                 if self.simulation_state.get() == SimulationState::Running {
                     self.simulation_state.set(SimulationState::Paused);
@@ -1830,6 +1882,7 @@ impl EngineEditor {
             }
             PlaybackAction::Stop => {
                 self.play_after_build = false;
+                self.play_after_scene_open = false;
                 self.simulation_state.set(SimulationState::Stopped);
                 self.disable_game_viewport_scene_scope();
                 self.enable_editor_viewport();
@@ -1842,6 +1895,23 @@ impl EngineEditor {
                         });
                 }
             }
+        }
+    }
+
+    fn start_play_after_scene_open(&mut self, scene: &Scene) {
+        if !self.play_after_scene_open
+            || self.pending_scene_open.is_some()
+            || self.scene_change_in_flight.is_some()
+            || self.build_receiver.is_some()
+        {
+            return;
+        }
+        self.play_after_scene_open = false;
+        match script_runtime::validate_scene_scripts(scene) {
+            Ok(()) => self.start_simulation(scene),
+            Err(error) => self.set_status(format!(
+                "The main scene could not be played because {error}"
+            )),
         }
     }
 
@@ -2069,6 +2139,7 @@ impl EngineEditor {
                         }
                         if engine_changed {
                             self.pending_previous_scene = None;
+                            self.play_after_scene_open = false;
                             self.set_status("Build succeeded, but the engine library changed. Restart the editor before running the new build.");
                             return;
                         }
@@ -2078,6 +2149,7 @@ impl EngineEditor {
                             }
                             Err(error) => {
                                 self.pending_previous_scene = None;
+                                self.play_after_scene_open = false;
                                 self.set_status(format!(
                                     "Build succeeded, but scripts could not be loaded: {error}"
                                 ));
@@ -2086,6 +2158,7 @@ impl EngineEditor {
                     }
                     Err(error) => {
                         self.pending_previous_scene = None;
+                        self.play_after_scene_open = false;
                         if !streamed {
                             self.push_console_line(&error);
                         }
@@ -2097,6 +2170,7 @@ impl EngineEditor {
                 self.build_receiver = None;
                 self.build_progress = None;
                 self.play_after_build = false;
+                self.play_after_scene_open = false;
                 self.pending_scene_open = None;
                 self.pending_previous_scene = None;
                 self.set_status("Project build stopped unexpectedly.");
@@ -2117,6 +2191,9 @@ impl EngineEditor {
                 "Build succeeded; loaded {count} script component(s). Opening scene..."
             ));
             self.queue_scene_open(target);
+            if self.scene_change_in_flight.is_none() {
+                self.play_after_scene_open = false;
+            }
         } else {
             match script_runtime::validate_scene_scripts(scene) {
                 Ok(()) => {
@@ -2411,6 +2488,11 @@ impl EngineEditor {
                                     .range(1..=u32::MAX),
                             );
                         });
+                        ui.checkbox(
+                            &mut draft.physics_interpolation_3d,
+                            "3D physics interpolation",
+                        );
+                        ui.weak("Smooths fixed-update 3D transforms between physics steps.");
                         for (label, gravity) in [
                             ("2D gravity", draft.gravity_2d.as_mut_slice()),
                             ("3D gravity", draft.gravity_3d.as_mut_slice()),
@@ -2562,7 +2644,10 @@ impl EngineEditor {
                 self.set_status("Wait for the current build or export to finish.");
                 self.leave_action = None;
             } else if self.simulation_state.get() != SimulationState::Stopped
-                && matches!(self.leave_action, Some(LeaveAction::Open(_)))
+                && matches!(
+                    self.leave_action,
+                    Some(LeaveAction::Open(_) | LeaveAction::OpenAndPlay(_))
+                )
             {
                 self.set_status("Stop the simulation before opening a scene.");
                 self.leave_action = None;
@@ -2579,7 +2664,7 @@ impl EngineEditor {
         egui::Window::new(match action {
             LeaveAction::Project(ProjectAction::Close) => "Close Project",
             LeaveAction::Project(ProjectAction::Quit) => "Quit",
-            LeaveAction::Open(_) => "Change Scene",
+            LeaveAction::Open(_) | LeaveAction::OpenAndPlay(_) => "Change Scene",
         })
         .open(&mut open)
         .collapsible(false)
@@ -2851,6 +2936,8 @@ impl Game for EngineEditor {
                     self.scene_history.push(previous);
                 }
                 *self.selected_object.borrow_mut() = None;
+            } else {
+                self.play_after_scene_open = false;
             }
         }
         if message == "Scene restored" && result.is_ok() {
@@ -3175,6 +3262,7 @@ impl Game for EngineEditor {
         }
         self.process_playback_action(scene);
         self.poll_build(scene);
+        self.start_play_after_scene_open(scene);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_export();
 
@@ -5015,6 +5103,53 @@ mod tests {
             editor.requested_playback_action.take(),
             Some(super::PlaybackAction::Play)
         ));
+    }
+
+    #[test]
+    fn play_main_scene_button_opens_the_configured_main_scene() {
+        let mut scene = Scene::new();
+        let mut editor = super::EngineEditor::default();
+        editor.create_editor_ui(&mut scene);
+        let mut settings = ProjectSettings::for_game::<super::EngineEditor>();
+        settings.startup_scene = super::StartupScene::File("res/levels/main.fscn".to_owned());
+        editor.game_settings = Some(settings);
+
+        scene
+            .find_object("Play Main Scene")
+            .expect("main-scene playback button")
+            .activated()
+            .emit(&());
+        editor.process_playback_action(&scene);
+
+        assert!(matches!(
+            editor.leave_action,
+            Some(super::LeaveAction::OpenAndPlay(
+                super::SceneOpenTarget::File { ref path, back: false }
+            )) if path == std::path::Path::new("res/levels/main.fscn")
+        ));
+    }
+
+    #[test]
+    fn successful_main_scene_open_starts_playback() {
+        let mut editor = super::EngineEditor::default();
+        let scene = Scene::new();
+        let message = "Loaded scene 'res/levels/main.fscn'";
+        editor.play_after_scene_open = true;
+        editor.scene_change_in_flight = Some(super::SceneChangeInFlight {
+            expected_message: message.to_owned(),
+            previous: None,
+            pop_history: false,
+            source_path: Some(std::path::PathBuf::from("res/levels/main.fscn")),
+        });
+
+        editor.editor_command_result(message, Ok(()));
+        editor.start_play_after_scene_open(&scene);
+
+        assert_eq!(
+            editor.simulation_state.get(),
+            super::SimulationState::Running
+        );
+        assert!(!editor.play_after_scene_open);
     }
 
     #[test]

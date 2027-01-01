@@ -270,6 +270,8 @@ pub struct Transform3D {
     scale: Vector3<f32>,
     #[serde(skip)]
     render_position: Option<ChunkPosition3D>,
+    #[serde(skip)]
+    render_rotation: Option<Quaternion<f32>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -313,6 +315,7 @@ impl From<Transform3DData> for Transform3D {
             rotation: data.rotation,
             scale: data.scale,
             render_position: None,
+            render_rotation: None,
         };
         transform.normalize_position();
         transform
@@ -520,6 +523,7 @@ impl Transform3D {
             rotation: Quaternion::one(),
             scale: Vector3::new(1.0, 1.0, 1.0),
             render_position: None,
+            render_rotation: None,
         }
     }
 
@@ -530,6 +534,14 @@ impl Transform3D {
 
     pub(crate) fn set_render_position(&mut self, position: Option<ChunkPosition3D>) {
         self.render_position = position;
+    }
+
+    pub(crate) fn render_rotation(&self) -> Quaternion<f32> {
+        self.render_rotation.unwrap_or(self.rotation)
+    }
+
+    pub(crate) fn set_render_rotation(&mut self, rotation: Option<Quaternion<f32>>) {
+        self.render_rotation = rotation;
     }
 
     pub fn chunk(&self) -> Vector3<i64> {

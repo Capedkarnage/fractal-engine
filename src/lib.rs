@@ -419,7 +419,8 @@ impl<G: Game> State<G> {
         self.input.clear_frame_state();
         if self.game.simulation_state() == SimulationState::Running {
             let fixed_delta = Duration::from_secs_f64(1.0 / self.settings.fixed_update_hz as f64);
-            self.physics_3d.apply_render_interpolation(
+            self.physics_3d.prepare_render_interpolation(
+                self.settings.physics_interpolation_3d,
                 (self.fixed_accumulator.as_secs_f64() / fixed_delta.as_secs_f64()) as f32,
             );
         }
