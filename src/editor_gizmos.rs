@@ -11,6 +11,7 @@ use fractal_engine_runtime::{
         transform::{Transform2D, Transform3D},
     },
     egui,
+    theme::{PASTEL_BLUE, PASTEL_GREEN, PASTEL_RED},
 };
 use serde::{Deserialize, Serialize};
 
@@ -351,11 +352,7 @@ impl TransformGizmos {
                 local.z.normalize(),
             ]
         };
-        let colors = [
-            egui::Color32::from_rgb(240, 70, 70),
-            egui::Color32::from_rgb(90, 220, 100),
-            egui::Color32::from_rgb(80, 140, 255),
-        ];
+        let colors = [PASTEL_RED, PASTEL_GREEN, PASTEL_BLUE];
         let painter = ctx
             .layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,

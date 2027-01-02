@@ -9,10 +9,13 @@ use std::{
     rc::Rc,
 };
 
-use crate::core::scene::{Component, ComponentField, Object};
 use crate::{
     core::scene::Scene,
     theme::{COMPILE, DARKACCENT, ERROR, EXPLANATION, INFO, LIGHTACCENT, RUNNING, WARNING},
+};
+use crate::{
+    core::scene::{Component, ComponentField, Object},
+    theme::TEXT_PRIMARY,
 };
 
 #[cfg(feature = "editor")]
@@ -1001,7 +1004,7 @@ fn draw_object_contents(
                     } else {
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0))
                     };
-                    ui.painter().image(*texture, rect, uv, egui::Color32::WHITE);
+                    ui.painter().image(*texture, rect, uv, TEXT_PRIMARY);
                 }
                 let mut child_ui = ui.new_child(
                     egui::UiBuilder::new()

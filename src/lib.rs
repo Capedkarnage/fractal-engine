@@ -226,7 +226,7 @@ impl<G: Game> State<G> {
             style.visuals.widgets.active.bg_fill = DARKACCENT;
             style.visuals.widgets.active.weak_bg_fill = DARKACCENT;
             style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, LIGHTACCENT);
-            style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+            style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, TEXT_PRIMARY);
 
             style.visuals.widgets.open.bg_fill = WIDGET_HOVERED;
             style.visuals.widgets.open.weak_bg_fill = WIDGET_HOVERED;

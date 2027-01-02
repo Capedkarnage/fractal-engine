@@ -8,8 +8,12 @@ pub const INFO: Color32 = Color32::from_rgb(236, 232, 240);
 pub const WARNING: Color32 = Color32::from_rgb(245, 224, 130);
 pub const ERROR: Color32 = Color32::from_rgb(245, 135, 148);
 pub const COMPILE: Color32 = Color32::from_rgb(245, 178, 130);
-pub const RUNNING: Color32 = egui::Color32::from_rgb(142, 230, 175);
+pub const RUNNING: Color32 = Color32::from_rgb(142, 230, 175);
 pub const EXPLANATION: Color32 = Color32::from_rgb(145, 198, 245);
+
+pub const PASTEL_RED: Color32 = Color32::from_rgb(245, 145, 145);
+pub const PASTEL_GREEN: Color32 = Color32::from_rgb(150, 230, 155);
+pub const PASTEL_BLUE: Color32 = Color32::from_rgb(150, 185, 250);
 
 pub const BG_EXTREME: Color32 = Color32::from_rgb(12, 14, 18);
 pub const BG_PANEL: Color32 = Color32::from_rgb(18, 20, 26);

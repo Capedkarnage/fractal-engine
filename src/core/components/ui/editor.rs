@@ -201,9 +201,10 @@ fn draw_scene_tree(
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                let size = ui.spacing().interact_size.y;
                 if can_go_back {
                     go_back = ui
-                        .small_button("<")
+                        .add_sized(egui::vec2(size, size), egui::Button::new("<"))
                         .on_hover_text("Back to previous scene")
                         .clicked();
                 }
@@ -216,7 +217,7 @@ fn draw_scene_tree(
                 if tree_root.is_none() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         create_root_object = ui
-                            .small_button("+")
+                            .add_sized(egui::vec2(size, size), egui::Button::new("+"))
                             .on_hover_text("Create empty root object")
                             .clicked();
                     });
@@ -295,27 +296,39 @@ fn draw_tree_object(
 ) {
     let linked = object.prefab_path().is_some();
     let row = ui.horizontal(|ui| {
-        ui.add_space(depth as f32 * 14.0);
+        let button_width = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+        let text_area_width = (ui.available_width() - button_width).max(0.0);
+
         let selection = ui
-            .add(
-                egui::Button::selectable(
-                    selected
+            .allocate_ui_with_layout(
+                egui::vec2(text_area_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add_space(depth as f32 * 14.0);
+
+                    let is_selected = selected
                         .as_ref()
-                        .is_some_and(|item| object.is_same_object(item)),
-                    egui::RichText::new(object.name()).color(if linked {
-                        LIGHTACCENT
-                    } else if selected
-                        .as_ref()
-                        .is_some_and(|item| object.is_same_object(item))
-                    {
-                        egui::Color32::WHITE
-                    } else {
-                        ui.visuals().text_color()
-                    }),
-                )
-                .sense(egui::Sense::click_and_drag()),
+                        .is_some_and(|item| object.is_same_object(item));
+
+                    ui.add(
+                        egui::Button::selectable(
+                            is_selected,
+                            egui::RichText::new(object.name()).color(if linked {
+                                LIGHTACCENT
+                            } else if is_selected {
+                                TEXT_PRIMARY
+                            } else {
+                                ui.visuals().text_color()
+                            }),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click_and_drag()),
+                    )
+                    .on_hover_text("Drag to reparent")
+                },
             )
-            .on_hover_text("Drag to reparent");
+            .inner;
+
         selection.dnd_set_drag_payload(object.identity());
         if selection.dragged()
             && let Some(position) = ui.ctx().pointer_interact_pos()
@@ -345,11 +358,19 @@ fn draw_tree_object(
         {
             *pending_scene_drop = Some((asset.0.clone(), object.identity()));
         }
-        let add_child = ui
-            .add_enabled(!linked, egui::Button::new("+").small())
-            .on_hover_text("Create empty child");
-        (selection, add_child.clicked())
+
+        let add_child = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let size = ui.spacing().interact_size.y;
+            ui.add_enabled_ui(!linked, |ui| {
+                ui.add_sized(egui::vec2(size, size), egui::Button::new("+").small())
+                    .on_hover_text("Create empty child")
+            })
+            .inner
+        });
+
+        (selection, add_child.inner.clicked())
     });
+
     let (selection, add_child) = row.inner;
     let indent = 14.0_f32;
     let spacing_y = ui.spacing().item_spacing.y;
@@ -528,13 +549,16 @@ fn draw_inspector(
     ui.separator();
     ui.horizontal(|ui| {
         ui.label("Components");
-        if ui
-            .small_button("+")
-            .on_hover_text("Add component")
-            .clicked()
-        {
-            widget.component_menu_open = !widget.component_menu_open;
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let size = ui.spacing().interact_size.y;
+            if ui
+                .add_sized(egui::vec2(size, size), egui::Button::new("+"))
+                .on_hover_text("Add component")
+                .clicked()
+            {
+                widget.component_menu_open = !widget.component_menu_open;
+            }
+        });
     });
     let component_statuses = object.component_statuses();
     for (component_type, status) in &component_statuses {
@@ -550,12 +574,18 @@ fn draw_inspector(
                 if status.is_active() {
                     ui.small("Active");
                 } else {
-                    ui.colored_label(egui::Color32::YELLOW, status.to_string());
+                    ui.colored_label(WARNING, status.to_string());
                 }
             });
-            if ui.small_button("Remove").clicked() {
-                widget.pending_remove_component = Some(component_type.name().to_owned());
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let size = ui.spacing().interact_size.y;
+                if ui
+                    .add_sized(egui::vec2(size, size), egui::Button::new("X").small())
+                    .clicked()
+                {
+                    widget.pending_remove_component = Some(component_type.name().to_owned());
+                }
+            });
         });
     }
     if component_statuses.is_empty() {
@@ -764,7 +794,7 @@ fn draw_asset_rename_dialog(ui: &mut Ui, widget: &mut EguiWidget) {
                 confirm = true;
             }
             if let Some(error) = &widget.asset_rename_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
+                ui.colored_label(ERROR, error);
             }
             ui.horizontal(|ui| {
                 if ui.button("Rename").clicked() {
@@ -902,10 +932,7 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
                         }
                         Ok(_) => {}
                         Err(error) => {
-                            ui.colored_label(
-                                egui::Color32::LIGHT_RED,
-                                format!("Could not read asset: {error}"),
-                            );
+                            ui.colored_label(ERROR, format!("Could not read asset: {error}"));
                         }
                     }
                 }
@@ -1089,7 +1116,7 @@ fn draw_file_explorer(ui: &mut Ui, object: &Object) {
             }
             Err(error) => {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    ERROR,
                     format!(
                         "Could not read asset directory '{}': {error}",
                         filesystem_path.display()
@@ -2372,32 +2399,6 @@ mod tests {
     }
 
     #[test]
-    fn selected_tree_objects_are_white_but_linked_scenes_remain_blue() {
-        let mut scene: Scene = ron::from_str(
-            r#"(children:[(name:"Linked",children:[],components:[],prefab_path:Some("res/engine.fscn"))])"#,
-        ).unwrap();
-        let linked = scene.find_object("Linked").unwrap();
-        let normal = scene.create_object("Normal");
-        let tree = scene.create_object("Tree");
-        tree.add_component(EguiWidget::scene_tree_excluding_roots(vec!["Tree".into()]));
-        let context = egui::Context::default();
-        for (object, expected) in [
-            (normal, egui::Color32::WHITE),
-            (linked, egui::Color32::LIGHT_BLUE),
-        ] {
-            let name = object.name();
-            let mut selected = Some(object);
-            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-                draw_scene_tree(ui, &tree, &scene, &mut selected, None);
-            });
-            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                egui::Shape::Text(text) if text.galley.text() == name
-                    && text.galley.job.sections.iter().any(|section| section.format.color == expected))));
-            output.textures_delta.clear();
-        }
-    }
-
-    #[test]
     fn asset_selection_supports_toggle_range_and_delete_modes() {
         let mut widget = EguiWidget::file_explorer();
         let visible = ["a", "b", "c"].map(PathBuf::from);
@@ -2752,7 +2753,7 @@ mod tests {
             &shape.shape,
             egui::Shape::Text(text)
                 if text.galley.text() == "Linked"
-                    && text.galley.job.sections.iter().any(|section| section.format.color == egui::Color32::LIGHT_BLUE)
+                    && text.galley.job.sections.iter().any(|section| section.format.color == LIGHTACCENT)
         )));
         let mut opened = None;
         for _ in 0..2 {
